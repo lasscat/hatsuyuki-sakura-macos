@@ -1,0 +1,17 @@
+# Commercial game assets (NEVER commit)
+*Hatsuyuki*Sakura*/
+game/
+*.pfs
+*.pfs.*
+*.exe
+*.dll
+*.dat
+*.icns
+
+# Local-only runbook
+STEPS.md
+
+# Build artifacts, diagnostics & OS clutter
+build/
+diagnostics/
+.DS_Store

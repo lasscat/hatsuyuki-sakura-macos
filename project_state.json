@@ -1,0 +1,151 @@
+{
+  "project": "Hatsuyuki Sakura (2024 FHD) Native Apple Silicon macOS Port",
+  "schema_version": 1,
+  "last_updated": "2026-12-12T19:16:00-08:00",
+  "current_phase": "phase_0_ready",
+  "phases": {
+    "phase_0_workspace_toolchain": {
+      "status": "pending",
+      "milestones": {
+        "verify_toolchain_and_ffmpeg_pkgconfig": false,
+        "create_workspace_scaffolding_and_gitignore": false,
+        "clone_artemis_compat": false,
+        "build_artc_and_tests_with_ffmpeg_and_apple_audio": false,
+        "ctest_100_percent_pass": false
+      }
+    },
+    "phase_1_game_recon": {
+      "status": "pending",
+      "milestones": {
+        "verify_and_list_all_pfs_volumes": false,
+        "check_patch_chain_gap_handling": false,
+        "inspect_system_ini_and_boot_scripts": false,
+        "inspect_movie_dat_codecs": false,
+        "audit_dll_hooks_shaders_and_emote": false
+      }
+    },
+    "phase_2_baseline_boot": {
+      "status": "pending",
+      "milestones": {
+        "build_artemis_mac_with_ffmpeg_and_apple_audio": false,
+        "run_artc_drive_headless_smoke": false,
+        "capture_artemis_mac_boot_logs_and_snapshots": false,
+        "triage_defect_matrix": false
+      }
+    },
+    "phase_3_compat_fixes": {
+      "status": "pending",
+      "milestones": {
+        "create_isolated_engine_branch": false,
+        "resolve_all_boot_and_gameplay_blockers": false,
+        "add_regression_tests_and_pass_ctest": false,
+        "export_clean_patches": false
+      }
+    },
+    "phase_4_native_app_wrapper": {
+      "status": "pending",
+      "milestones": {
+        "create_app_cmake_and_appkit_shell": false,
+        "configure_retina_scaling_and_menus": false,
+        "configure_native_application_support_save_path": false,
+        "generate_local_icns_and_info_plist": false,
+        "build_and_sign_standalone_app": false
+      }
+    },
+    "phase_5_verification_qa": {
+      "status": "pending",
+      "milestones": {
+        "verify_pure_arm64_no_rosetta": false,
+        "verify_title_op_ed_video": false,
+        "verify_bgm_voice_se_audio": false,
+        "verify_save_load_backlog_persistence": false,
+        "verify_fullscreen_retina_and_repo_cleanliness": false
+      }
+    }
+  },
+  "environment": {
+    "target_os": "macOS (Apple Silicon)",
+    "target_arch": "arm64",
+    "homebrew_prefix": "/opt/homebrew",
+    "game_dir": "<INSERT_PATH_TO_GAME_FOLDER>",
+    "save_dir_target": "~/Library/Application Support/HatsuyukiSakura/",
+    "required_tools": [
+      "Xcode Command Line Tools",
+      "git",
+      "cmake (>= 3.16)",
+      "ninja",
+      "pkg-config",
+      "ffmpeg",
+      "zlib (macOS SDK or Homebrew)"
+    ]
+  },
+  "upstream": {
+    "repo_url": "https://github.com/SIRENA-Core/artemis-compat.git",
+    "local_path": "third_party/artemis-compat",
+    "pinned_commit": null,
+    "patch_branch": "port/hatsuyuki-sakura",
+    "selected_graphics_backend": "DESKTOP_GL (tentative; ANGLE/GLES fallback if needed)",
+    "selected_audio_backend": "APPLE",
+    "ffmpeg_enabled": true
+  },
+  "game_layout_checklist": {
+    "executable": "hatsuyuki.exe",
+    "pfs_volumes": [
+      "hatsuyuki.pfs",
+      "hatsuyuki.pfs.000",
+      "hatsuyuki.pfs.001",
+      "hatsuyuki.pfs.010",
+      "hatsuyuki.pfs.011",
+      "hatsuyuki.pfs.012"
+    ],
+    "windows_dlls": [
+      "artemissteam64.dll",
+      "steam_api64.dll",
+      "iarsys64.dll",
+      "d3dcompiler_47.dll"
+    ],
+    "loose_files": [
+      "system/extend/auth.lua (0 bytes)"
+    ],
+    "movie_dir_summary": "movie/*.dat (multi-language OP/ED variants; container/codec not yet inspected)"
+  },
+  "discovered_quirks": [
+    {
+      "id": "Q001",
+      "severity": "investigate_phase_1",
+      "summary": "Non-contiguous .pfs patch volume numbering (.000, .001, then .010, .011, .012)",
+      "status": "unverified",
+      "notes": "Verify in Phase 1 whether artemis-compat PackManager stops scanning at .002 or discovers all numeric suffixes."
+    },
+    {
+      "id": "Q002",
+      "severity": "investigate_phase_1",
+      "summary": "0-byte loose override file at system/extend/auth.lua",
+      "status": "unverified",
+      "notes": "Verify whether loose-file precedence in PackManager properly overrides any archived system/extend/auth.lua when file size is 0 bytes."
+    },
+    {
+      "id": "Q003",
+      "severity": "investigate_phase_1",
+      "summary": "Windows extension DLLs present (artemissteam64.dll, steam_api64.dll, iarsys64.dll, d3dcompiler_47.dll)",
+      "status": "unverified",
+      "notes": "Audit Lua scripts in Phase 1 for e:dll or Steam/iarsys calls that may need clean macOS stubs."
+    },
+    {
+      "id": "Q004",
+      "severity": "investigate_phase_1",
+      "summary": "Movies stored as movie/*.dat",
+      "status": "unverified",
+      "notes": "Inspect with file/xxd/ffprobe in Phase 1 to determine actual container/codec and whether headers are obfuscated."
+    },
+    {
+      "id": "Q005",
+      "severity": "investigate_phase_0",
+      "summary": "Homebrew FFmpeg API compatibility",
+      "status": "unverified",
+      "notes": "Confirm artemis-compat compiles cleanly with ARTC_HAS_FFMPEG=1 against Homebrew FFmpeg headers during Phase 0."
+    }
+  ],
+  "blockers": [],
+  "next_action": "Execute Phase 0: verify pkg-config FFmpeg discovery, scaffold workspace directories, clone SIRENA-Core/artemis-compat into third_party/artemis-compat, build artc + tests, and run ctest."
+}
