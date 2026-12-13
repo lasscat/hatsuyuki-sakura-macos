@@ -1,7 +1,7 @@
 From 2accc4b77af89ca7fff69080255d32f553ed5d69 Mon Sep 17 00:00:00 2001
 From: lasscat <68801127+lasscat@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 19:38:25 -0800
-Subject: [PATCH 4/4] text: add get_message_layer_width, multi-font glyph
+Subject: [PATCH 4/5] text: add get_message_layer_width, multi-font glyph
  cache, and /font restore
 
 ---

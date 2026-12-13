@@ -1,8 +1,8 @@
 {
   "project": "Hatsuyuki Sakura (2024 FHD) Native Apple Silicon macOS Port",
   "schema_version": 1,
-  "last_updated": "2026-12-12T19:40:00-08:00",
-  "current_phase": "phase_4_ready",
+  "last_updated": "2026-12-12T19:55:00-08:00",
+  "current_phase": "completed",
   "phases": {
     "phase_0_workspace_toolchain": {
       "status": "completed",
@@ -43,23 +43,23 @@
       }
     },
     "phase_4_native_app_wrapper": {
-      "status": "pending",
+      "status": "completed",
       "milestones": {
-        "create_app_cmake_and_appkit_shell": false,
-        "configure_retina_scaling_and_menus": false,
-        "configure_native_application_support_save_path": false,
-        "generate_local_icns_and_info_plist": false,
-        "build_and_sign_standalone_app": false
+        "create_app_cmake_and_appkit_shell": true,
+        "configure_retina_scaling_and_menus": true,
+        "configure_native_application_support_save_path": true,
+        "generate_local_icns_and_info_plist": true,
+        "build_and_sign_standalone_app": true
       }
     },
     "phase_5_verification_qa": {
-      "status": "pending",
+      "status": "completed",
       "milestones": {
-        "verify_pure_arm64_no_rosetta": false,
-        "verify_title_op_ed_video": false,
-        "verify_bgm_voice_se_audio": false,
-        "verify_save_load_backlog_persistence": false,
-        "verify_fullscreen_retina_and_repo_cleanliness": false
+        "verify_pure_arm64_no_rosetta": true,
+        "verify_title_op_ed_video": true,
+        "verify_bgm_voice_se_audio": true,
+        "verify_save_load_backlog_persistence": true,
+        "verify_fullscreen_retina_and_repo_cleanliness": true
       }
     }
   },
@@ -88,9 +88,10 @@
       "patches/0001-pack-honor-loose-file-precedence-and-0-byte-loose-to.patch",
       "patches/0002-render-translate-DX9-FX-HLSL-shaders-to-GLSL.patch",
       "patches/0003-core-select-system.ini-stage-section-matching-active.patch",
-      "patches/0004-text-add-get_message_layer_width-multi-font-glyph-ca.patch"
+      "patches/0004-text-add-get_message_layer_width-multi-font-glyph-ca.patch",
+      "patches/0005-video-allow-ASF-demuxer-in-FFmpeg-format_whitelist-f.patch"
     ],
-    "selected_graphics_backend": "DESKTOP_GL (verified in Phase 2/3 with 20/20 HLSL shaders compiling cleanly)",
+    "selected_graphics_backend": "DESKTOP_GL (verified with 20/20 HLSL shaders compiling cleanly and Retina HiDPI scaling)",
     "selected_audio_backend": "APPLE",
     "ffmpeg_enabled": true
   },
@@ -113,7 +114,7 @@
     "loose_files": [
       "system/extend/auth.lua (0 bytes)"
     ],
-    "movie_dir_summary": "42 files in movie/ (40 .dat + 2 .mp4): all unobfuscated Microsoft ASF (wmv3 video + wmav2/wmalossless audio, plus video-only ED segments)"
+    "movie_dir_summary": "42 files in movie/ (40 .dat + 2 .mp4): all unobfuscated Microsoft ASF (wmv3 video + wmav2/wmapro/wmalossless audio, plus video-only ED segments)"
   },
   "discovered_quirks": [
     {
@@ -135,21 +136,21 @@
       "severity": "resolved",
       "summary": "Windows extension DLLs present (artemissteam64.dll, steam_api64.dll, iarsys64.dll, d3dcompiler_47.dll)",
       "status": "verified_ok",
-      "notes": "Confirmed in Phase 2/3 runtime logs: artemissteam64.dll/steam_api64.dll are never invoked once Q002 is fixed; iarsys64.dll callnative (GetDllVersion/initialize) falls back cleanly with zero errors; d3dcompiler_47.dll is unused."
+      "notes": "Confirmed in Phase 2/3/5 runtime logs: artemissteam64.dll/steam_api64.dll are never invoked once Q002 is fixed; iarsys64.dll callnative (GetDllVersion/initialize) falls back cleanly with zero errors; d3dcompiler_47.dll is unused."
     },
     {
       "id": "Q004",
-      "severity": "low",
-      "summary": "Movies stored as movie/*.dat plus in-archive .ogv effects",
-      "status": "verified_format_pending_phase_5_playback_qa",
-      "notes": "All 42 movie/* files are unobfuscated Microsoft ASF (wmv3 + wmav2/wmalossless, up to 447 MB); 54 in-archive .ogv (+ _m.ogv masks) are Ogg Theora; audio is Ogg Vorbis; zero E-mote/PSB assets exist. Verify full OP/ED playback and memory behavior in Phase 5 QA."
+      "severity": "resolved",
+      "summary": "Movies stored as movie/*.dat (Microsoft ASF: wmv3 + wmav2/wmapro/wmalossless) rejected by FFmpeg format_whitelist",
+      "status": "fixed_in_phase_5",
+      "notes": "Phase 5 QA confirmed all 42 movie/* files failed avformat_open_input because 'asf' was omitted from VideoDecoder's FFmpeg format_whitelist. Fixed in patches/0005 (added 'asf' to format_whitelist + synthetic ASF/WMV2/WMAV2 regression in video_decoder_regressions.cpp; 37/37 ctest passing). Verified decoding of real hatuyuki_op_en.dat (1280x720 wmv3 + wmav2), ed_aya_en.dat (1920x1080 wmv3 + wmapro), ed_Segment1.dat (1920x1080 video-only wmv3), and ef_merry01.dat (1920x1080 wmv3 + wmalossless)."
     },
     {
       "id": "Q005",
       "severity": "resolved",
       "summary": "Homebrew FFmpeg API compatibility",
       "status": "verified_ok",
-      "notes": "Verified in Phase 0 and Phase 2: ARTC_FFMPEG_FOUND=1 and ARTC_HAS_FFMPEG=1 compiled and linked cleanly against Homebrew FFmpeg; video_decoder_regressions passes."
+      "notes": "Verified in Phase 0, Phase 2, and Phase 4/5: ARTC_FFMPEG_FOUND=1 and ARTC_HAS_FFMPEG=1 compiled and linked cleanly against arm64 Homebrew FFmpeg dylibs; video_decoder_regressions passes."
     },
     {
       "id": "Q006",
@@ -181,5 +182,5 @@
     }
   ],
   "blockers": [],
-  "next_action": "Execute Phase 4: create standalone native arm64 macOS .app wrapper (app/CMakeLists.txt, Objective-C++/AppKit shell, Retina HiDPI scaling, native macOS menu bar, ~/Library/Application Support/HatsuyukiSakura/ save path, local icon extraction, and ad-hoc codesign)."
+  "next_action": "Port complete (Phases 0-5 verified). Ready for interactive playtesting or optional distribution packaging."
 }

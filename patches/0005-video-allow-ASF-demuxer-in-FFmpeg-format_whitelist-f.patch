@@ -1,0 +1,94 @@
+From fcd7bdf556b1ca91cf967bbf2c4af46b288a0cc5 Mon Sep 17 00:00:00 2001
+From: lasscat <68801127+lasscat@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 19:50:49 -0800
+Subject: [PATCH 5/5] video: allow ASF demuxer in FFmpeg format_whitelist for
+ WMV/WMA .dat movies
+
+---
+ src/render/video_decoder.cpp        |  2 +-
+ tests/CMakeLists.txt                | 11 +++++++++--
+ tests/video_decoder_regressions.cpp | 26 +++++++++++++++++++++++++-
+ 3 files changed, 35 insertions(+), 4 deletions(-)
+
+diff --git a/src/render/video_decoder.cpp b/src/render/video_decoder.cpp
+index 176280a..d920ff0 100644
+--- a/src/render/video_decoder.cpp
++++ b/src/render/video_decoder.cpp
+@@ -70,7 +70,7 @@ struct Track {
+         format=avformat_alloc_context(); if(!format) return false;
+         format->pb=io; format->flags|=AVFMT_FLAG_CUSTOM_IO;
+         AVDictionary* options=nullptr;
+-        av_dict_set(&options,"format_whitelist","mov,ogg,avi,matroska,webm,mpeg,mpegvideo",0);
++        av_dict_set(&options,"format_whitelist","mov,ogg,avi,matroska,webm,mpeg,mpegvideo,asf",0);
+         const int opened=avformat_open_input(&format,nullptr,nullptr,&options);
+         av_dict_free(&options);
+         if(opened<0) return DecodeError("open container",opened);
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index bf95988..9324d65 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -178,11 +178,18 @@ if(ARTC_DEFINES AND "ARTC_HAS_FFMPEG=1" IN_LIST ARTC_DEFINES)
+                 -f lavfi -i sine=frequency=440:sample_rate=48000:duration=0.5
+                 -c:v mpeg4 -c:a aac -shortest "${ARTC_TEST_MOVIE}"
+             VERBATIM)
++        set(ARTC_TEST_ASF_MOVIE "${CMAKE_CURRENT_BINARY_DIR}/synthetic-movie.dat")
++        add_custom_command(OUTPUT "${ARTC_TEST_ASF_MOVIE}"
++            COMMAND "${ARTC_FFMPEG_TOOL}" -loglevel error -y
++                -f lavfi -i color=c=red:s=32x32:r=10:d=0.5
++                -f lavfi -i sine=frequency=440:sample_rate=48000:duration=0.5
++                -f asf -c:v wmv2 -c:a wmav2 -shortest "${ARTC_TEST_ASF_MOVIE}"
++            VERBATIM)
+         add_executable(video_decoder_regressions video_decoder_regressions.cpp
+-            "${ARTC_TEST_MOVIE}")
++            "${ARTC_TEST_MOVIE}" "${ARTC_TEST_ASF_MOVIE}")
+         target_link_libraries(video_decoder_regressions PRIVATE artemis_core)
+         add_test(NAME video_decoder_regressions COMMAND video_decoder_regressions
+-            "${ARTC_TEST_MOVIE}")
++            "${ARTC_TEST_MOVIE}" "${ARTC_TEST_ASF_MOVIE}")
+     endif()
+ endif()
+ 
+diff --git a/tests/video_decoder_regressions.cpp b/tests/video_decoder_regressions.cpp
+index 37f37ed..9c9031f 100644
+--- a/tests/video_decoder_regressions.cpp
++++ b/tests/video_decoder_regressions.cpp
+@@ -9,7 +9,7 @@ static void Check(bool value, const char* message) {
+     if(!value) { std::cerr<<message<<'\n'; std::exit(1); }
+ }
+ int main(int argc,char** argv) {
+-    Check(argc==2,"provide a synthetic movie");
++    Check(argc>=2,"provide a synthetic movie");
+     std::ifstream file(argv[1],std::ios::binary);
+     auto bytes=std::make_shared<std::vector<uint8_t>>(std::istreambuf_iterator<char>(file),std::istreambuf_iterator<char>());
+     artc::VideoDecoder video;
+@@ -36,6 +36,30 @@ int main(int argc,char** argv) {
+     size_t repeated=0;
+     for(int n=0;n<110;++n) repeated+=loop->ReadStereo(pcm,512);
+     Check(repeated==110*512 && !loop->Ended(),"loop audio keeps filling output across the end");
++    if(argc>=3) {
++        std::ifstream asf_file(argv[2],std::ios::binary);
++        auto asf_bytes=std::make_shared<std::vector<uint8_t>>(
++            std::istreambuf_iterator<char>(asf_file),std::istreambuf_iterator<char>());
++        artc::VideoDecoder asf_video;
++        Check(asf_video.Open(asf_bytes),"open ASF/WMV .dat movie from memory");
++        artc::VideoDecoder::Frame asf_frame;
++        int asf_frames=0; double asf_last=-1;
++        while(asf_video.Next(asf_frame)) {
++            Check(asf_frame.width==32 && asf_frame.height==32 && asf_frame.rgba.size()==4096,"ASF decoded frame dimensions");
++            Check(asf_frame.pts_ms>=asf_last,"ASF presentation timestamps are ordered");
++            asf_last=asf_frame.pts_ms;
++            ++asf_frames;
++        }
++        Check(asf_frames>=4,"decode ASF video frames");
++        auto asf_audio=asf_video.OpenAudio(false);
++        Check(bool(asf_audio) && asf_audio->SampleRate()==48000,"decode ASF WMA audio as stereo PCM");
++        size_t asf_total=0; int asf_peak=0;
++        for(int n=0;n<200 && !asf_audio->Ended();++n) {
++            const size_t read=asf_audio->ReadStereo(pcm,512); asf_total+=read;
++            for(size_t i=0;i<read*2;++i) asf_peak=std::max(asf_peak,std::abs(int(pcm[i])));
++        }
++        Check(asf_audio->Ended() && asf_total>10000 && asf_peak>1000,"ASF audio drains WMA stream");
++    }
+     auto broken=std::make_shared<std::vector<uint8_t>>(40,0);
+     artc::VideoDecoder invalid;
+     Check(!invalid.Open(broken),"reject malformed movie data");
