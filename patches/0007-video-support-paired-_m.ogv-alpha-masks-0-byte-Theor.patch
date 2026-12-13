@@ -1,0 +1,401 @@
+From 573f40c82b74b96857bc66704e7be419636283c6 Mon Sep 17 00:00:00 2001
+From: lasscat <68801127+lasscat@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:17:25 -0800
+Subject: [PATCH 07/12] video: support paired _m.ogv alpha masks, 0-byte Theora
+ packets, extensionless .ogv, and wait{video}
+
+---
+ src/render/video_decoder.cpp        |  4 +-
+ src/render/video_decoder.h          |  1 +
+ src/render/video_player.cpp         | 78 ++++++++++++++++++++++++++---
+ src/render/video_player.h           |  9 +++-
+ src/script/lua_tags_nav.cpp         | 47 +++++++++++++++--
+ tests/CMakeLists.txt                | 10 +++-
+ tests/video_decoder_regressions.cpp | 66 ++++++++++++++++++++++++
+ 7 files changed, 201 insertions(+), 14 deletions(-)
+
+diff --git a/src/render/video_decoder.cpp b/src/render/video_decoder.cpp
+index d920ff0..257af2a 100644
+--- a/src/render/video_decoder.cpp
++++ b/src/render/video_decoder.cpp
+@@ -105,7 +105,7 @@ struct Track {
+             do {
+                 av_packet_unref(packet);
+                 status=av_read_frame(format,packet);
+-            } while(status>=0 && packet->stream_index!=stream);
++            } while(status>=0 && (packet->stream_index!=stream || packet->size==0));
+             if(status<0) {
+                 if(status!=AVERROR_EOF) DecodeError("read packet",status);
+                 draining=true;
+@@ -204,6 +204,7 @@ bool VideoDecoder::Open(Bytes bytes) {
+     if(rate.num>0 && rate.den>0) impl_->frame_ms=1000.0*rate.den/rate.num;
+     return true;
+ }
++void VideoDecoder::Close() { impl_=std::make_unique<Impl>(); }
+ bool VideoDecoder::Next(Frame& out) {
+     auto& v=impl_->video;
+     if(!v.Next()) return false;
+@@ -237,6 +238,7 @@ struct VideoDecoder::Impl {};
+ VideoDecoder::VideoDecoder() : impl_(new Impl) {}
+ VideoDecoder::~VideoDecoder() = default;
+ bool VideoDecoder::Open(Bytes) { return false; }
++void VideoDecoder::Close() {}
+ bool VideoDecoder::Next(Frame&) { return false; }
+ bool VideoDecoder::Rewind() { return false; }
+ double VideoDecoder::DurationMs() const { return 0; }
+diff --git a/src/render/video_decoder.h b/src/render/video_decoder.h
+index 559e4da..b95ff9d 100644
+--- a/src/render/video_decoder.h
++++ b/src/render/video_decoder.h
+@@ -18,6 +18,7 @@ public:
+     VideoDecoder();
+     ~VideoDecoder();
+     bool Open(Bytes bytes);
++    void Close();
+     bool Next(Frame& frame);
+     bool Rewind();
+     double DurationMs() const;
+diff --git a/src/render/video_player.cpp b/src/render/video_player.cpp
+index bf4c377..226721c 100644
+--- a/src/render/video_player.cpp
++++ b/src/render/video_player.cpp
+@@ -8,27 +8,63 @@ VideoPlayer::VideoPlayer(Compositor& compositor, Audio& audio) : compositor_(com
+ VideoPlayer::~VideoPlayer() { Stop(); }
+ 
+ bool VideoPlayer::Start(VideoDecoder::Bytes bytes, const std::string& layer, bool loop,
+-                        bool fullscreen, int volume, double now_ms) {
++                        bool fullscreen, int volume, double now_ms,
++                        VideoDecoder::Bytes mask_bytes) {
+     Stop();
+     if(!decoder_.Open(std::move(bytes)) || !decoder_.Next(next_)) return false;
++    has_mask_=false; mask_cur_valid_=false; mask_next_valid_=false;
++    if(mask_bytes && !mask_bytes->empty() && mask_decoder_.Open(std::move(mask_bytes))) {
++        if(mask_decoder_.Next(mask_next_)) {
++            has_mask_=true;
++            mask_cur_=mask_next_;
++            mask_cur_valid_=true;
++            mask_next_valid_=mask_decoder_.Next(mask_next_);
++        } else {
++            mask_decoder_.Close();
++        }
++    }
+     layer_=layer; audio_key_="movie:"+layer;
+     loop_=loop; fullscreen_=fullscreen; started_ms_=now_ms; cycle_ms_=elapsed_ms_=0;
+     next_valid_=active_=true;
+     end_ms_=std::max(decoder_.DurationMs(),next_.pts_ms+next_.duration_ms);
++    if(has_mask_) end_ms_=std::max(end_ms_,mask_decoder_.DurationMs());
+     if(fullscreen_) {
+         const uint8_t black[]={0,0,0,255};
+         compositor_.SetPixels(layer_+".0",black,1,1);
+         compositor_.SetProps(layer_+".0",{{"w",std::to_string(compositor_.StageWidth())},
+                                         {"h",std::to_string(compositor_.StageHeight())}});
+     }
+-    Present(next_);
++    cur_=next_;
++    Present(cur_);
+     if(auto pcm=decoder_.OpenAudio(loop)) audio_.PlayStream(audio_key_,std::move(pcm),volume);
+     return true;
+ }
+ 
+ void VideoPlayer::Present(const VideoDecoder::Frame& frame) {
+     const std::string id=fullscreen_ ? layer_+".1" : layer_;
+-    compositor_.SetPixels(id,frame.rgba.data(),frame.width,frame.height);
++    const uint8_t* rgba=frame.rgba.data();
++    if(has_mask_ && mask_cur_valid_ && mask_cur_.width>0 && mask_cur_.height>0 &&
++       mask_cur_.rgba.size()==static_cast<size_t>(mask_cur_.width)*mask_cur_.height*4) {
++        composite_rgba_=frame.rgba;
++        const int w=frame.width, h=frame.height;
++        const int mw=mask_cur_.width, mh=mask_cur_.height;
++        if(mw==w && mh==h) {
++            const size_t pixels=static_cast<size_t>(w)*h;
++            for(size_t i=0;i<pixels;++i)
++                composite_rgba_[i*4+3]=mask_cur_.rgba[i*4];
++        } else {
++            for(int y=0;y<h;++y) {
++                const int my=(y*mh)/h;
++                for(int x=0;x<w;++x) {
++                    const int mx=(x*mw)/w;
++                    composite_rgba_[(static_cast<size_t>(y)*w+x)*4+3]=
++                        mask_cur_.rgba[(static_cast<size_t>(my)*mw+mx)*4];
++                }
++            }
++        }
++        rgba=composite_rgba_.data();
++    }
++    compositor_.SetPixels(id,rgba,frame.width,frame.height);
+     if(fullscreen_) {
+         const float scale=std::min(float(compositor_.StageWidth())/frame.width,
+                                   float(compositor_.StageHeight())/frame.height);
+@@ -51,17 +87,43 @@ void VideoPlayer::Update(double now_ms) {
+     const double elapsed=elapsed_ms_=std::max(elapsed_ms_,
+         audio_ms>=0 ? audio_ms : now_ms-started_ms_);
+     if(audio_ms>=0) started_ms_=now_ms-elapsed;
++    bool mask_updated=false;
++    if(has_mask_) {
++        int mdecoded=0;
++        while(mask_next_valid_ && mask_next_.pts_ms+cycle_ms_<=elapsed && mdecoded++<8) {
++            mask_cur_=std::move(mask_next_);
++            mask_cur_valid_=true;
++            mask_updated=true;
++            end_ms_=std::max(end_ms_,cycle_ms_+mask_cur_.pts_ms+mask_cur_.duration_ms);
++            mask_next_valid_=mask_decoder_.Next(mask_next_);
++        }
++    }
+     int decoded=0;
++    bool color_updated=false;
+     while(next_valid_ && next_.pts_ms+cycle_ms_<=elapsed && decoded++<8) {
+-        Present(next_);
+-        end_ms_=std::max(end_ms_,cycle_ms_+next_.pts_ms+next_.duration_ms);
++        cur_=std::move(next_);
++        Present(cur_);
++        color_updated=true;
++        end_ms_=std::max(end_ms_,cycle_ms_+cur_.pts_ms+cur_.duration_ms);
+         next_valid_=decoder_.Next(next_);
+     }
+-    if(!next_valid_ && elapsed>=end_ms_) {
++    // If the color stream only had a static keyframe (e.g. ef_scene_black.ogv)
++    // while the paired _m.ogv alpha mask keeps animating, re-composite with the
++    // updated mask frame.
++    if(mask_updated && !color_updated && cur_.width>0 && cur_.height>0) {
++        Present(cur_);
++    }
++    if(!next_valid_ && (!has_mask_ || !mask_next_valid_) && elapsed>=end_ms_) {
+         if(loop_ && decoder_.Rewind() && decoder_.Next(next_)) {
+             cycle_ms_=end_ms_;
+             next_valid_=true;
+             end_ms_=cycle_ms_+std::max(decoder_.DurationMs(),next_.pts_ms+next_.duration_ms);
++            if(has_mask_ && mask_decoder_.Rewind() && mask_decoder_.Next(mask_next_)) {
++                mask_cur_=mask_next_;
++                mask_cur_valid_=true;
++                mask_next_valid_=mask_decoder_.Next(mask_next_);
++                end_ms_=std::max(end_ms_,cycle_ms_+mask_decoder_.DurationMs());
++            }
+         } else if(!audio_playing) Stop();
+     }
+ }
+@@ -69,7 +131,11 @@ void VideoPlayer::Update(double now_ms) {
+ void VideoPlayer::Stop() {
+     if(!active_) return;
+     active_=false;
++    has_mask_=false; mask_cur_valid_=false; mask_next_valid_=false; next_valid_=false;
+     audio_.Stop(audio_key_);
+     compositor_.DeleteLayer(layer_);
++    decoder_.Close();
++    mask_decoder_.Close();
++    composite_rgba_.clear();
+ }
+ } // namespace artc
+diff --git a/src/render/video_player.h b/src/render/video_player.h
+index 426d3a9..4c40194 100644
+--- a/src/render/video_player.h
++++ b/src/render/video_player.h
+@@ -10,7 +10,8 @@ public:
+     VideoPlayer(Compositor& compositor, Audio& audio);
+     ~VideoPlayer();
+     bool Start(VideoDecoder::Bytes bytes, const std::string& layer, bool loop,
+-               bool fullscreen, int volume, double now_ms);
++               bool fullscreen, int volume, double now_ms,
++               VideoDecoder::Bytes mask_bytes = nullptr);
+     void Update(double now_ms);
+     void Stop();
+     bool Active() const { return active_; }
+@@ -20,9 +21,13 @@ private:
+     Compositor& compositor_;
+     Audio& audio_;
+     VideoDecoder decoder_;
+-    VideoDecoder::Frame next_;
++    VideoDecoder mask_decoder_;
++    VideoDecoder::Frame cur_, next_;
++    VideoDecoder::Frame mask_cur_, mask_next_;
++    std::vector<uint8_t> composite_rgba_;
+     std::string layer_, audio_key_;
+     double started_ms_=0, cycle_ms_=0, end_ms_=0, elapsed_ms_=0;
+     bool active_=false, loop_=false, fullscreen_=false, next_valid_=false;
++    bool has_mask_=false, mask_cur_valid_=false, mask_next_valid_=false;
+ };
+ } // namespace artc
+diff --git a/src/script/lua_tags_nav.cpp b/src/script/lua_tags_nav.cpp
+index 518520a..2a611d2 100644
+--- a/src/script/lua_tags_nav.cpp
++++ b/src/script/lua_tags_nav.cpp
+@@ -11,6 +11,7 @@
+ #include "util/save_storage.h"
+ #include "log/logger.h"
+ #include <algorithm>
++#include <cctype>
+ #include <cmath>
+ #include <cstdlib>
+ #include <string>
+@@ -23,15 +24,42 @@ bool LuaEngine::TagVideo(const std::string &tag, TagAttrs &m) {
+     const std::string id=fullscreen ? "2147483647.artc_movie" : m["id"];
+     if(m["file"].empty()) { videos_.erase(id); return true; }
+     auto bytes=std::make_shared<std::vector<uint8_t>>();
+-    const std::string file=ResolvePackPath(m["file"]);
+-    if(!packs_ || !packs_->Read(file,*bytes)) {
++    std::string file=ResolvePackPath(m["file"]);
++    if(!packs_) {
+         Log(kLogError,"video: file not found: "+file); return true;
+     }
++    if(!packs_->Read(file,*bytes)) {
++        const size_t slash=file.find_last_of('/');
++        const size_t dot=file.find_last_of('.');
++        if((dot==std::string::npos || (slash!=std::string::npos && dot<slash)) &&
++           packs_->Read(file+".ogv",*bytes)) {
++            file+=".ogv";
++        } else {
++            Log(kLogError,"video: file not found: "+file); return true;
++        }
++    }
++    VideoDecoder::Bytes mask_bytes;
++    if(!fullscreen && file.size()>4) {
++        std::string ext=file.substr(file.size()-4);
++        for(char& c : ext) c=static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++        if(ext==".ogv") {
++            const std::string stem=file.substr(0,file.size()-4);
++            const bool already_mask=stem.size()>=2 &&
++                stem[stem.size()-2]=='_' &&
++                (stem.back()=='m' || stem.back()=='M');
++            if(!already_mask) {
++                auto mb=std::make_shared<std::vector<uint8_t>>();
++                if(packs_->Read(stem+"_m.ogv",*mb) && !mb->empty()) {
++                    mask_bytes=std::move(mb);
++                }
++            }
++        }
++    }
+     videos_.erase(id);
+     auto player=std::make_unique<VideoPlayer>(*compositor_,*audio_);
+     const auto volume=vars_.find("s.videovol");
+     const int gain=volume==vars_.end() ? 1000 : std::atoi(volume->second.c_str());
+-    if(!player->Start(bytes,id,m["loop"]=="1",fullscreen,gain,NowMs())) {
++    if(!player->Start(bytes,id,m["loop"]=="1",fullscreen,gain,NowMs(),std::move(mask_bytes))) {
+         Log(kLogError,"video: decoder failed: "+file); return true;
+     }
+     videos_[id]=std::move(player);
+@@ -78,6 +106,19 @@ bool LuaEngine::TagWait(const std::string &tag, TagAttrs &m) {
+     const auto i0 = m.find("0");
+     if (time == 0 && i0 != m.end()) time = std::atoi(i0->second.c_str());
+     const std::string in = m["input"];
++    // KrKr2-Next: video=ID waits for that layered video to finish (input may skip).
++    const std::string vid = m["video"];
++    if (!vid.empty()) {
++        if (videos_.count(vid)) {
++            video_wait_ = vid;
++            video_skip_ = (in == "0") ? 0 : 1;
++            SetWaiting(true);
++            if (time > 0) SetTimedWait(time, in == "1" || in == "2");
++        } else if (time > 0) {
++            SetTimedWait(time, in == "1" || in == "2");
++        }
++        return true;
++    }
+     // KrKr2-Next: se=N waits for that voice to end (input may still skip).
+     const std::string se = m["se"];
+     if (!se.empty()) {
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 9324d65..7e685e7 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -185,11 +185,17 @@ if(ARTC_DEFINES AND "ARTC_HAS_FFMPEG=1" IN_LIST ARTC_DEFINES)
+                 -f lavfi -i sine=frequency=440:sample_rate=48000:duration=0.5
+                 -f asf -c:v wmv2 -c:a wmav2 -shortest "${ARTC_TEST_ASF_MOVIE}"
+             VERBATIM)
++        set(ARTC_TEST_MASK_MOVIE "${CMAKE_CURRENT_BINARY_DIR}/synthetic-mask.mp4")
++        add_custom_command(OUTPUT "${ARTC_TEST_MASK_MOVIE}"
++            COMMAND "${ARTC_FFMPEG_TOOL}" -loglevel error -y
++                -f lavfi -i color=c=0x808080:s=32x32:r=10:d=0.5
++                -c:v mpeg4 "${ARTC_TEST_MASK_MOVIE}"
++            VERBATIM)
+         add_executable(video_decoder_regressions video_decoder_regressions.cpp
+-            "${ARTC_TEST_MOVIE}" "${ARTC_TEST_ASF_MOVIE}")
++            "${ARTC_TEST_MOVIE}" "${ARTC_TEST_ASF_MOVIE}" "${ARTC_TEST_MASK_MOVIE}")
+         target_link_libraries(video_decoder_regressions PRIVATE artemis_core)
+         add_test(NAME video_decoder_regressions COMMAND video_decoder_regressions
+-            "${ARTC_TEST_MOVIE}" "${ARTC_TEST_ASF_MOVIE}")
++            "${ARTC_TEST_MOVIE}" "${ARTC_TEST_ASF_MOVIE}" "${ARTC_TEST_MASK_MOVIE}")
+     endif()
+ endif()
+ 
+diff --git a/tests/video_decoder_regressions.cpp b/tests/video_decoder_regressions.cpp
+index 9c9031f..5619f95 100644
+--- a/tests/video_decoder_regressions.cpp
++++ b/tests/video_decoder_regressions.cpp
+@@ -1,5 +1,12 @@
+ #include "render/video_decoder.h"
++#include "render/video_player.h"
++#include "render/compositor.h"
++#include "audio/audio.h"
++#include "core/engine_context.h"
++#include "script/lua_engine.h"
++#include "pack/sha1.h"
+ #include <cmath>
++#include <filesystem>
+ #include <fstream>
+ #include <iostream>
+ #include <iterator>
+@@ -60,6 +67,65 @@ int main(int argc,char** argv) {
+         }
+         Check(asf_audio->Ended() && asf_total>10000 && asf_peak>1000,"ASF audio drains WMA stream");
+     }
++    if(argc>=4) {
++        std::ifstream mask_file(argv[3],std::ios::binary);
++        auto mask_bytes=std::make_shared<std::vector<uint8_t>>(
++            std::istreambuf_iterator<char>(mask_file),std::istreambuf_iterator<char>());
++        // Verify paired alpha-mask video compositing in VideoPlayer + extensionless .ogv & _m.ogv discovery.
++        const auto tmp=std::filesystem::temp_directory_path()/"artc_video_mask_regression";
++        std::filesystem::remove_all(tmp);
++        std::filesystem::create_directories(tmp/"anime");
++        std::filesystem::create_directories(tmp/"system");
++        {
++            // Minimal valid 1-entry pf8 pack so EngineContext::Open mounts loose files in tmp.
++            auto put32=[](std::vector<uint8_t>& v,uint32_t x) {
++                v.push_back(x&0xFF); v.push_back((x>>8)&0xFF);
++                v.push_back((x>>16)&0xFF); v.push_back((x>>24)&0xFF);
++            };
++            const std::string nm="system.ini", body="[WINDOWS]\nWIDTH=1920\nHEIGHT=1080\n";
++            std::vector<uint8_t> rec;
++            put32(rec,static_cast<uint32_t>(nm.size()));
++            rec.insert(rec.end(),nm.begin(),nm.end());
++            put32(rec,0);
++            const uint32_t idx_sz=static_cast<uint32_t>(rec.size()+8+4);
++            put32(rec,7+idx_sz);
++            put32(rec,static_cast<uint32_t>(body.size()));
++            std::vector<uint8_t> hashed; put32(hashed,1);
++            hashed.insert(hashed.end(),rec.begin(),rec.end());
++            uint8_t key[20]{}; artc::Sha1(hashed.data(),hashed.size(),key);
++            std::vector<uint8_t> pf8={'p','f','8'};
++            put32(pf8,idx_sz); pf8.insert(pf8.end(),hashed.begin(),hashed.end());
++            for(size_t i=0;i<body.size();++i) pf8.push_back(static_cast<uint8_t>(body[i])^key[i%20]);
++            std::ofstream f(tmp/"root.pfs",std::ios::binary);
++            f.write(reinterpret_cast<const char*>(pf8.data()),pf8.size());
++        }
++        {
++            std::ofstream f(tmp/"system/first.iet",std::ios::binary);
++            f<<"*top\n[stop]\n";
++        }
++        {
++            std::ofstream f(tmp/"anime/fx.ogv",std::ios::binary);
++            f.write(reinterpret_cast<const char*>(bytes->data()),bytes->size());
++        }
++        {
++            std::ofstream f(tmp/"anime/fx_m.ogv",std::ios::binary);
++            f.write(reinterpret_cast<const char*>(mask_bytes->data()),mask_bytes->size());
++        }
++        artc::EngineContext ctx;
++        Check(ctx.Open(tmp.string(),"windows"),"open synthetic video mask dir");
++        Check(ctx.Start(false) && ctx.BootFramework(),"boot synthetic video mask session");
++        Check(ctx.lua().DoString(R"(
++            e:tag{'video', id='10', file='anime/fx', loop='1'}
++            e:tag{'wait', video='10', input='1'}
++        )","extensionless ogv + paired mask + wait"),"extensionless .ogv + _m.ogv + wait{video} succeed");
++        const artc::Layer* l=nullptr;
++        for(const auto& item : ctx.compositor().Layers())
++            if(item.id=="10") { l=&item; break; }
++        Check(l!=nullptr && l->tex_w==32 && l->tex_h==32 && ctx.lua().IsWaiting(),
++              "extensionless .ogv created layer and wait{video} engaged wait state");
++        ctx.Shutdown();
++        std::filesystem::remove_all(tmp);
++    }
+     auto broken=std::make_shared<std::vector<uint8_t>>(40,0);
+     artc::VideoDecoder invalid;
+     Check(!invalid.Open(broken),"reject malformed movie data");

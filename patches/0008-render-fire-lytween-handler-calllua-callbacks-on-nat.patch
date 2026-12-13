@@ -1,0 +1,149 @@
+From 7c36d86d016e311243a608249b4f4c89c130a241 Mon Sep 17 00:00:00 2001
+From: lasscat <68801127+lasscat@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:18:04 -0800
+Subject: [PATCH 08/12] render: fire lytween handler=calllua callbacks on
+ natural completion
+
+---
+ src/render/compositor.cpp            | 17 +++++++++++++----
+ src/render/compositor.h              |  9 +++++++++
+ src/script/lua_engine.cpp            |  4 ++++
+ tests/engine_context_regressions.cpp | 20 ++++++++++++++++++++
+ 4 files changed, 46 insertions(+), 4 deletions(-)
+
+diff --git a/src/render/compositor.cpp b/src/render/compositor.cpp
+index a7bb839..32a9585 100644
+--- a/src/render/compositor.cpp
++++ b/src/render/compositor.cpp
+@@ -867,6 +867,9 @@ void Compositor::AddTween(const std::string &id,
+     else tw.to = ToF(pair);
+     if (!from.empty()) { tw.from = ToF(from); tw.from_current = false; }
+     else if (comma != std::string::npos) { tw.from = ToF(pair.substr(0, comma)); tw.from_current = false; }
++    if (get("handler") == "calllua") {
++        tw.on_finish_fn = get("function");
++    }
+     if (collecting_tweens_) tween_set_.push_back(tw);
+     else QueueTween(tw, true);
+ }
+@@ -1025,7 +1028,11 @@ bool Compositor::Update(double now_ms) {
+         }
+         ApplyParam(*target, tw.param, v);
+         changed = true;
+-        if (done) it = tweens_.erase(it); else ++it;
++        if (done) {
++            if (!tw.on_finish_fn.empty())
++                finished_tween_callbacks_.push_back(std::move(tw.on_finish_fn));
++            it = tweens_.erase(it);
++        } else ++it;
+     }
+     if (trans_active_) {
+         if (now_ms - trans_start_ms_ >= trans_time_ms_) trans_active_ = false;
+@@ -1049,8 +1056,9 @@ double Compositor::PendingAnimationMsImpl(double now_ms, bool blocking_only) con
+     for (const Tween &tw : tweens_) {
+         const double duration = tw.Duration();
+         // A zero-time segment still has a finite delay even with loop=-1.
+-        // Skip actual endless motion, not every negative repeat declaration.
+-        if (blocking_only && std::isinf(duration)) continue;
++        // Skip actual endless motion and async handler=calllua timer tweens
++        // (e.g. Config sample-text timers) from blocking script [wait] calls.
++        if (blocking_only && (std::isinf(duration) || !tw.on_finish_fn.empty())) continue;
+         const double end = tw.start_ms + duration;
+         if (end - now_ms > remain) remain = end - now_ms;
+     }
+@@ -1939,6 +1947,7 @@ void Compositor::ReleaseGl() {
+     layers_.clear();
+     tweens_.clear();
+     tween_set_.clear(); collecting_tweens_ = false;
++    finished_tween_callbacks_.clear();
+     if (trans_rule_tex_) { glDeleteTextures(1, &trans_rule_tex_); trans_rule_tex_ = 0; }
+     if (last_frame_tex_) { glDeleteTextures(1, &last_frame_tex_); last_frame_tex_ = 0; }
+     if (scene_fbo_) { glDeleteFramebuffers(1, &scene_fbo_); scene_fbo_ = 0; }
+@@ -2603,7 +2612,7 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
+     return true;
+ }
+ void Compositor::Shutdown() { InvalidateLayerIndex(); layers_.clear(); present_cb_ = nullptr; }
+-void Compositor::ReleaseGl() { ++revision_; InvalidateLayerIndex(); layers_.clear(); tweens_.clear(); tween_set_.clear(); collecting_tweens_ = false; trans_active_ = false; gl_ready_ = false; }
++void Compositor::ReleaseGl() { ++revision_; InvalidateLayerIndex(); layers_.clear(); tweens_.clear(); tween_set_.clear(); finished_tween_callbacks_.clear(); collecting_tweens_ = false; trans_active_ = false; gl_ready_ = false; }
+ uint32_t Compositor::RenderStageMask(const std::string &, const std::vector<std::string> &) { return 0; }
+ uint32_t Compositor::RenderStageMask(int, const std::vector<std::string> &) { return 0; }
+ void Compositor::ReleaseStageMasks(const std::string &) {}
+diff --git a/src/render/compositor.h b/src/render/compositor.h
+index 678612d..30db3b3 100644
+--- a/src/render/compositor.h
++++ b/src/render/compositor.h
+@@ -298,6 +298,13 @@ public:
+     // Advance tweens/transition to `now_ms`; returns true when the picture
+     // changed (the caller redraws). Call once per frame before Draw().
+     bool Update(double now_ms);
++    // Drain Lua function names registered via [lytween handler="calllua" function=...]
++    // whose finite tweens completed naturally during Update().
++    std::vector<std::string> TakeFinishedTweenCallbacks() {
++        std::vector<std::string> out;
++        out.swap(finished_tween_callbacks_);
++        return out;
++    }
+     // All active animation time for host redraw gating, including infinity
+     // for decorative loops that continue beneath the running script.
+     double PendingAnimationMs(double now_ms) const;
+@@ -402,6 +409,7 @@ private:
+         bool started = false;
+         int repeat = 0;          // extra traversals; -1 repeats indefinitely
+         bool yoyo = false;       // alternate traversal direction
++        std::string on_finish_fn; // [lytween handler="calllua" function=...]
+         double Duration() const;
+         float FinalValue() const;
+     };
+@@ -449,6 +457,7 @@ private:
+     std::vector<Tween> tweens_;
+     bool collecting_tweens_ = false;
+     std::vector<Tween> tween_set_;
++    std::vector<std::string> finished_tween_callbacks_;
+     // [anime] frame animation state per layer.
+     struct AnimeFrame {
+         double time_ms = 0;
+diff --git a/src/script/lua_engine.cpp b/src/script/lua_engine.cpp
+index f2faa24..0bae941 100644
+--- a/src/script/lua_engine.cpp
++++ b/src/script/lua_engine.cpp
+@@ -742,6 +742,10 @@ bool LuaEngine::RunEnterFrame() {
+     UpdateVideos();
+     UpdateEmotes();
+     PollSoundFinish();
++    if (compositor_) {
++        for (const auto &fn : compositor_->TakeFinishedTweenCallbacks())
++            CallGlobalInternal(fn, false);
++    }
+     const auto it = event_handlers_.find("onEnterFrame");
+     bool ok=true;
+     if (it != event_handlers_.end() && !it->second.empty()) {
+diff --git a/tests/engine_context_regressions.cpp b/tests/engine_context_regressions.cpp
+index 6ab63f6..0564037 100644
+--- a/tests/engine_context_regressions.cpp
++++ b/tests/engine_context_regressions.cpp
+@@ -216,6 +216,26 @@ int main() {
+         Check(unconf == nullptr || (unconf->text.empty() && unconf->w == 0 && unconf->h == 0),
+               "fontinit + attribute-less font does not rasterize fallback text at origin");
+     }
++    Check(ctx.lua().DoString(R"(
++        tween_done_count = 0
++        tween_cancelled_count = 0
++        function on_tween_done() tween_done_count = tween_done_count + 1 end
++        function on_tween_cancelled() tween_cancelled_count = tween_cancelled_count + 1 end
++        e:tag{'lyc', id='tw.done', width='1', height='1', color='0xffffffff'}
++        e:tag{'lytween', id='tw.done', param='alpha', from='254', to='255', time='10', handler='calllua', ['function']='on_tween_done'}
++        e:tag{'lyc', id='tw.cancel', width='1', height='1', color='0xffffffff'}
++        e:tag{'lytween', id='tw.cancel', param='alpha', from='254', to='255', time='10', handler='calllua', ['function']='on_tween_cancelled'}
++        e:tag{'lytweendel', id='tw.cancel'}
++    )", "lytween calllua callbacks"), "schedule lytween calllua callbacks");
++    Check(ctx.compositor().PendingBlockingAnimationMs(ctx.lua().NowMs()) == 0.0 &&
++          ctx.compositor().PendingAnimationMs(ctx.lua().NowMs()) > 0.0,
++          "handler=calllua timer tween does not block [wait] while remaining active");
++    ctx.compositor().Update(ctx.lua().NowMs() + 50.0);
++    ctx.lua().RunEnterFrame();
++    Check(ctx.lua().DoString(
++              "assert(tween_done_count == 1 and tween_cancelled_count == 0, 'only completed lytween fired calllua')",
++              "verify lytween calllua"),
++          "completed lytween fires handler=calllua while lytweendel suppresses it");
+     ctx.Shutdown();
+     Check(ctx.Open(dual.string(), "android"), "open dual-os pack as android");
+     Check(ctx.stageW() == 1280 && ctx.stageH() == 720, "android os selects [ANDROID] 1280x720 stage");

@@ -1,7 +1,7 @@
 From fcd7bdf556b1ca91cf967bbf2c4af46b288a0cc5 Mon Sep 17 00:00:00 2001
 From: lasscat <68801127+lasscat@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 19:50:49 -0800
-Subject: [PATCH 5/5] video: allow ASF demuxer in FFmpeg format_whitelist for
+Subject: [PATCH 05/12] video: allow ASF demuxer in FFmpeg format_whitelist for
  WMV/WMA .dat movies
 
 ---

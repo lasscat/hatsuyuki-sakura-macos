@@ -1,0 +1,282 @@
+From d2cab92dea91aabfdc87e22381d65ca3c9c67dad Mon Sep 17 00:00:00 2001
+From: lasscat <68801127+lasscat@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:55:17 -0800
+Subject: [PATCH 12/12] input: implement command skip ([skip]/[exec
+ command=skip]) and Ctrl-hold skip
+
+---
+ src/script/lua_engine.cpp       | 42 ++++++++++++++++++++++++--
+ src/script/lua_engine.h         |  5 ++++
+ src/script/lua_tag_dispatch.cpp |  1 +
+ src/script/lua_tags_input.cpp   | 28 ++++++++++++++---
+ src/script/lua_tags_nav.cpp     |  6 +++-
+ tests/runtime_regressions.cpp   | 53 +++++++++++++++++++++++++++++++++
+ 6 files changed, 128 insertions(+), 7 deletions(-)
+
+diff --git a/src/script/lua_engine.cpp b/src/script/lua_engine.cpp
+index 0bae941..f2e223d 100644
+--- a/src/script/lua_engine.cpp
++++ b/src/script/lua_engine.cpp
+@@ -1530,6 +1530,7 @@ void LuaEngine::AdvanceByInput() {
+     if (advanced_this_frame_) return;
+     advanced_this_frame_ = true;
+     if (auto_enabled_ && auto_stop_click_) { SetAutoMode(false); return; }
++    if (skip_enabled_) { SetSkipMode(false); return; }
+     if (wait_accept_input_ && compositor_ && compositor_->FinishText(NowMs())) return;
+     if (wait_accept_input_) SetWaiting(false);
+ }
+@@ -1577,6 +1578,16 @@ void LuaEngine::DispatchFrameInput() {
+             AdvanceByInput();break;
+         }
+     } else if(input_.Query(13,InputState::Decide)) AdvanceByInput();
++    bool ctrl_held = false;
++    if (skip_allowed_) {
++        const auto ctrl_role = key_roles_.find(14);
++        if (ctrl_role != key_roles_.end()) {
++            for (int key : ctrl_role->second) {
++                if (input_.Query(key, InputState::Down)) { ctrl_held = true; break; }
++            }
++        }
++    }
++    SetControlSkip(ctrl_held);
+ }
+ 
+ void LuaEngine::DispatchClick(float x, float y, bool allow_fallback) {
+@@ -1913,6 +1924,24 @@ void LuaEngine::SetAutoMode(bool enabled) {
+     if (script_runner_) script_runner_->EndEvent(token);
+ }
+ 
++void LuaEngine::SetSkipMode(bool enabled) {
++    if (enabled && !skip_allowed_) return;
++    if (skip_enabled_ == enabled) return;
++    skip_enabled_ = enabled;
++    vars_.erase("s.status.commandskip");
++    sysvals_["status.commandskip"] = enabled ? "1" : "0";
++    FireNamedEvent(enabled ? "oncommandskipin" : "oncommandskipout");
++}
++
++void LuaEngine::SetControlSkip(bool enabled) {
++    if (enabled && !skip_allowed_) return;
++    if (control_skip_ == enabled) return;
++    control_skip_ = enabled;
++    vars_.erase("s.status.controlskip");
++    sysvals_["status.controlskip"] = enabled ? "1" : "0";
++    FireNamedEvent(enabled ? "oncontrolskipin" : "oncontrolskipout");
++}
++
+ void LuaEngine::FireNamedEvent(const std::string &key) {
+     const auto it = named_events_.find(key);
+     if (it == named_events_.end()) return;
+@@ -2017,6 +2046,15 @@ bool LuaEngine::IsWaiting() {
+         // Same ordering: announce OUT with the {sound} reason intact.
+         SetWaiting(false);
+     }
++    if (waiting_ && video_wait_.empty() && (skip_enabled_ || control_skip_)) {
++        if (skip_enabled_ && !control_skip_ && !skip_unread_ &&
++            sysvals_["status.alreadyread"] == "0") {
++            SetSkipMode(false);
++        } else if (wait_accept_input_ || (!timed_wait_ && !se_wait_)) {
++            if (compositor_) compositor_->FinishText(NowMs());
++            SetWaiting(false);
++        }
++    }
+     if (waiting_ && !timed_wait_ && !se_wait_ && auto_enabled_) {
+         bool blocked = compositor_ && compositor_->PendingTextMs(NowMs()) > 0;
+         for (const auto& key : auto_sync_se_)
+@@ -2195,7 +2233,7 @@ bool LuaEngine::LoadSnapshot(const std::string& file) {
+             if(prefix!="g." && prefix!="s." && prefix!="t.")vars_[v.first]=std::move(v.second);
+         }
+         advance(LoadPhase::RestoreData);
+-        tag_queue_.clear();SuspendWait();SetAutoMode(false);
++        tag_queue_.clear();SuspendWait();SetAutoMode(false);SetSkipMode(false);SetControlSkip(false);
+         save_image_={};
+         videos_.clear();emotes_.clear();if(audio_)audio_->StopAll();if(sounds_)sounds_->Reset();
+         onsoundfinish_.clear();pending_click_=false;drag_id_.clear();lyevents_.clear();
+@@ -2240,7 +2278,7 @@ bool LuaEngine::LoadSnapshot(const std::string& file) {
+         if(prefix!="g." && prefix!="s." && prefix!="t.")vars_[v.first]=std::move(v.second);
+     }
+     advance(LoadPhase::RestoreData);
+-    tag_queue_.clear();SuspendWait();SetAutoMode(false);
++    tag_queue_.clear();SuspendWait();SetAutoMode(false);SetSkipMode(false);SetControlSkip(false);
+     save_image_={};
+     videos_.clear();emotes_.clear();if(audio_)audio_->StopAll();if(sounds_)sounds_->Reset();
+     onsoundfinish_.clear();pending_click_=false;drag_id_.clear();lyevents_.clear();
+diff --git a/src/script/lua_engine.h b/src/script/lua_engine.h
+index 5f9d5fa..9ccd30d 100644
+--- a/src/script/lua_engine.h
++++ b/src/script/lua_engine.h
+@@ -296,6 +296,7 @@ private:
+     bool TagDebugRaw(lua_State *L);
+     // input / auto-mode / event registries (lua_tags_input.cpp)
+     bool TagAutoMode(const std::string &tag, TagAttrs &m);
++    bool TagSkip(const std::string &tag, TagAttrs &m);
+     bool TagExecAutoMode(const std::string &tag, TagAttrs &m);
+     bool TagAutoModeEvent(const std::string &tag, TagAttrs &m);
+     bool TagKeyConfig(const std::string &tag, TagAttrs &m);
+@@ -393,6 +394,8 @@ private:
+     void DispatchClick(float x, float y, bool allow_fallback);
+     void AdvanceByInput();
+     void SetAutoMode(bool enabled);
++    void SetSkipMode(bool enabled);
++    void SetControlSkip(bool enabled);
+     void FireNamedEvent(const std::string &key);
+     void UpdateVideos();
+     void UpdateEmotes();
+@@ -472,6 +475,8 @@ private:
+     bool announcing_ = false;
+     bool auto_allowed_ = true, auto_enabled_ = false;
+     bool auto_stop_click_ = true, auto_stop_stop_ = true;
++    bool skip_allowed_ = true, skip_unread_ = true;
++    bool skip_enabled_ = false, control_skip_ = false;
+     std::vector<std::string> auto_sync_se_;
+     AutoReadTimer auto_timer_;
+     std::map<std::string, std::vector<std::pair<std::string, std::string>>> auto_events_;
+diff --git a/src/script/lua_tag_dispatch.cpp b/src/script/lua_tag_dispatch.cpp
+index fb7e33c..b1e6e40 100644
+--- a/src/script/lua_tag_dispatch.cpp
++++ b/src/script/lua_tag_dispatch.cpp
+@@ -84,6 +84,7 @@ LuaEngine::TagTable() {
+     static const std::unordered_map<std::string, LuaEngine::TagHandler> k = {
+         // input / auto-mode
+         {"automode", &LuaEngine::TagAutoMode},
++        {"skip", &LuaEngine::TagSkip},
+         {"exec", &LuaEngine::TagExecAutoMode},
+         {"setonautomodein", &LuaEngine::TagAutoModeEvent},
+         {"setonautomodeout", &LuaEngine::TagAutoModeEvent},
+diff --git a/src/script/lua_tags_input.cpp b/src/script/lua_tags_input.cpp
+index 339fcf9..74a78f7 100644
+--- a/src/script/lua_tags_input.cpp
++++ b/src/script/lua_tags_input.cpp
+@@ -31,12 +31,30 @@ bool LuaEngine::TagAutoMode(const std::string &tag, TagAttrs &m) {
+     return true;
+ }
+ 
+-bool LuaEngine::TagExecAutoMode(const std::string &tag, TagAttrs &m) {
+-    if (m["command"] != "automode") return false;
+-    SetAutoMode(m.count("mode") ? m["mode"] != "0" : !auto_enabled_);
++bool LuaEngine::TagSkip(const std::string &tag, TagAttrs &m) {
++    if (m.count("allow")) {
++        skip_allowed_ = m["allow"] != "0";
++        if (!skip_allowed_) {
++            SetSkipMode(false);
++            SetControlSkip(false);
++        }
++    }
++    if (m.count("unread")) skip_unread_ = m["unread"] != "0";
+     return true;
+ }
+ 
++bool LuaEngine::TagExecAutoMode(const std::string &tag, TagAttrs &m) {
++    if (m["command"] == "automode") {
++        SetAutoMode(m.count("mode") ? m["mode"] != "0" : !auto_enabled_);
++        return true;
++    }
++    if (m["command"] == "skip") {
++        SetSkipMode(m.count("mode") ? m["mode"] != "0" : !skip_enabled_);
++        return true;
++    }
++    return false;
++}
++
+ bool LuaEngine::TagAutoModeEvent(const std::string &tag, TagAttrs &m) {
+     const auto event = tag.substr(3);
+     if (tag.compare(0, 3, "set") == 0) auto_events_[event] = {m.begin(), m.end()};
+@@ -45,7 +63,8 @@ bool LuaEngine::TagAutoModeEvent(const std::string &tag, TagAttrs &m) {
+ }
+ 
+ bool LuaEngine::TagKeyConfig(const std::string &tag, TagAttrs &m) {
+-    auto& keys=key_roles_[std::atoi(m["role"].c_str())];
++    const int role_id = std::atoi(m["role"].c_str());
++    auto& keys=key_roles_[role_id];
+     keys.clear();
+     const auto& list=m["keys"];
+     size_t start=0;
+@@ -59,6 +78,7 @@ bool LuaEngine::TagKeyConfig(const std::string &tag, TagAttrs &m) {
+         if(end==std::string::npos) break;
+         start=end+1;
+     }
++    if (role_id == 14 && keys.empty()) SetControlSkip(false);
+     return true;
+ }
+ 
+diff --git a/src/script/lua_tags_nav.cpp b/src/script/lua_tags_nav.cpp
+index 3d39d13..c057528 100644
+--- a/src/script/lua_tags_nav.cpp
++++ b/src/script/lua_tags_nav.cpp
+@@ -154,7 +154,11 @@ bool LuaEngine::TagWait(const std::string &tag, TagAttrs &m) {
+ // from a [return] (always pops the frame).
+ bool LuaEngine::TagStopReturn(const std::string &tag, TagAttrs &m) {
+     if (!stop_handler_) return false;
+-    if (tag == "stop" && auto_stop_stop_) SetAutoMode(false);
++    if (tag == "stop") {
++        if (auto_stop_stop_) SetAutoMode(false);
++        SetSkipMode(false);
++        SetControlSkip(false);
++    }
+     stop_handler_(tag);
+     return true;
+ }
+diff --git a/tests/runtime_regressions.cpp b/tests/runtime_regressions.cpp
+index baf2db8..40d7277 100644
+--- a/tests/runtime_regressions.cpp
++++ b/tests/runtime_regressions.cpp
+@@ -2043,6 +2043,59 @@ int main(int argc, char** argv) {
+         scene.DeleteLayer("video");
+         std::filesystem::remove_all(slot_dir);
+     }
++
++    // ---- Command skip ([skip] + [exec command=skip]) and Ctrl-hold skip (role 14) ----
++    {
++        artc::LuaEngine skip_lua;
++        artc::Compositor skip_comp;
++        skip_comp.Init(640, 360);
++        Check(skip_lua.Init(&packs, ini, "windows", 640, 360, &skip_comp), "lua init (skip regressions)");
++        Check(skip_lua.DoString(
++                  "skip_in=0; skip_out=0; ctrl_in=0; ctrl_out=0\n"
++                  "function on_skip_in() skip_in=skip_in+1 end\n"
++                  "function on_skip_out() skip_out=skip_out+1 end\n"
++                  "function on_ctrl_in() ctrl_in=ctrl_in+1 end\n"
++                  "function on_ctrl_out() ctrl_out=ctrl_out+1 end\n"
++                  "e:tag{'setoncommandskipin', ['function']='on_skip_in'}\n"
++                  "e:tag{'setoncommandskipout', ['function']='on_skip_out'}\n"
++                  "e:tag{'setoncontrolskipin', ['function']='on_ctrl_in'}\n"
++                  "e:tag{'setoncontrolskipout', ['function']='on_ctrl_out'}\n"
++                  "e:tag{'skip', allow='1', unread='1'}\n"
++                  "e:tag{'exec', command='skip', mode='1'}\n",
++                  "enable command skip"),
++              "enable command skip");
++        Check(skip_lua.DoString("assert(e:var('s.status.commandskip')=='1' and skip_in==1)", "check skip on"),
++              "exec command=skip turns on status.commandskip and fires oncommandskipin");
++        skip_lua.SetWaiting(true);
++        Check(!skip_lua.IsWaiting(), "command skip immediately advances click-wait");
++        skip_lua.SetTimedWait(5000, true);
++        Check(!skip_lua.IsWaiting(), "command skip advances input-interruptible timed wait");
++        skip_lua.SetTimedWait(5000, false);
++        Check(skip_lua.IsWaiting(), "command skip respects non-interruptible wait (input=0)");
++        skip_lua.SuspendWait();
++        Check(skip_lua.DoString("e:tag{'skip', allow='0'}", "disallow skip"), "disallow skip");
++        Check(skip_lua.DoString("assert(e:var('s.status.commandskip')=='0' and skip_out==1)", "check skip off"),
++              "skip allow=0 disables command skip and fires oncommandskipout");
++
++        // Ctrl-hold skip via keyconfig role=14 (key 17)
++        Check(skip_lua.DoString(
++                  "e:tag{'var', name='s.status.controlskip', data='0'}\n"
++                  "e:tag{'skip', allow='1', unread='1'}\n"
++                  "e:tag{'keyconfig', role='14', keys='17'}\n",
++                  "configure ctrl skip"),
++              "configure ctrl skip");
++        skip_lua.PushKeyDown(17);
++        skip_lua.RunEnterFrame();
++        Check(skip_lua.DoString("assert(e:var('s.status.controlskip')=='1' and ctrl_in==1)", "check ctrl skip on"),
++              "holding role-14 key activates controlskip (overriding any stale var)");
++        skip_lua.SetWaiting(true);
++        Check(!skip_lua.IsWaiting(), "controlskip advances click-wait while key is held");
++        skip_lua.PushKeyUp(17);
++        skip_lua.RunEnterFrame();
++        Check(skip_lua.DoString("assert(e:var('s.status.controlskip')=='0' and ctrl_out==1)", "check ctrl skip off"),
++              "releasing role-14 key deactivates controlskip and fires oncontrolskipout");
++    }
++
+     Check(e3_private_pass,"Pass private nonloop fades exactly 20 frames once, without finishing globals or loops");
+     std::cout << "audio channels and wait regressions passed\n";
+ }

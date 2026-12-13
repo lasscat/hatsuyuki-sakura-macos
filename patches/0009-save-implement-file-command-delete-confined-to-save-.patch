@@ -1,0 +1,126 @@
+From 90f45105f731be404804ca453207cd62e7336883 Mon Sep 17 00:00:00 2001
+From: lasscat <68801127+lasscat@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:27:11 -0800
+Subject: [PATCH 09/12] save: implement [file command=delete] confined to save
+ directory
+
+---
+ src/script/lua_engine.h         |  1 +
+ src/script/lua_tag_dispatch.cpp |  1 +
+ src/script/lua_tags_nav.cpp     | 13 +++++++++++++
+ src/util/save_storage.cpp       |  9 +++++++++
+ src/util/save_storage.h         |  1 +
+ tests/save_regressions.cpp      | 20 ++++++++++++++++++++
+ 6 files changed, 45 insertions(+)
+
+diff --git a/src/script/lua_engine.h b/src/script/lua_engine.h
+index 152e289..5f9d5fa 100644
+--- a/src/script/lua_engine.h
++++ b/src/script/lua_engine.h
+@@ -315,6 +315,7 @@ private:
+     bool TagLoad(const std::string &tag, TagAttrs &m);
+     bool TagTakeSs(const std::string &tag, TagAttrs &m);
+     bool TagSaveSs(const std::string &tag, TagAttrs &m);
++    bool TagFile(const std::string &tag, TagAttrs &m);
+     bool TagWt(const std::string &tag, TagAttrs &m);
+     bool TagNoOp(const std::string &tag, TagAttrs &m);
+     // audio (lua_tags_audio.cpp)
+diff --git a/src/script/lua_tag_dispatch.cpp b/src/script/lua_tag_dispatch.cpp
+index dc93685..fb7e33c 100644
+--- a/src/script/lua_tag_dispatch.cpp
++++ b/src/script/lua_tag_dispatch.cpp
+@@ -116,6 +116,7 @@ LuaEngine::TagTable() {
+         {"load", &LuaEngine::TagLoad},
+         {"takess", &LuaEngine::TagTakeSs},
+         {"savess", &LuaEngine::TagSaveSs},
++        {"file", &LuaEngine::TagFile},
+         {"wt", &LuaEngine::TagWt},
+         // audio: one handler computes the shared channel/time/gain params
+         {"splay", &LuaEngine::TagAudio},        {"sxfade", &LuaEngine::TagAudio},
+diff --git a/src/script/lua_tags_nav.cpp b/src/script/lua_tags_nav.cpp
+index 2a611d2..3d39d13 100644
+--- a/src/script/lua_tags_nav.cpp
++++ b/src/script/lua_tags_nav.cpp
+@@ -231,6 +231,19 @@ bool LuaEngine::TagSaveSs(const std::string &tag, TagAttrs &m) {
+     return true;
+ }
+ 
++bool LuaEngine::TagFile(const std::string &tag, TagAttrs &m) {
++    const std::string cmd = m["command"];
++    const std::string target = m["target"];
++    if (cmd == "delete" && !target.empty()) {
++        if (DeleteSaveFile(save_dir_, target)) {
++            Log(kLogInfo, "file: deleted " + target);
++        } else {
++            Log(kLogWarn, "file: refused or failed delete: " + target);
++        }
++    }
++    return true;
++}
++
+ // [wt] waits for running tweens/transitions.
+ bool LuaEngine::TagWt(const std::string &tag, TagAttrs &m) {
+     if (!compositor_) return false;
+diff --git a/src/util/save_storage.cpp b/src/util/save_storage.cpp
+index f5c41ff..8680fc0 100644
+--- a/src/util/save_storage.cpp
++++ b/src/util/save_storage.cpp
+@@ -52,6 +52,15 @@ bool WriteSaveFile(const std::string& path,const std::vector<uint8_t>& bytes) {
+     if(!ok)std::remove(tmp.c_str());
+     return ok;
+ }
++bool DeleteSaveFile(const std::string& directory,const std::string& file) {
++    const auto path=SavePath(directory,file);
++    if(path.empty()) return false;
++    std::error_code ec;
++    const auto st=std::filesystem::symlink_status(path,ec);
++    if(ec==std::errc::no_such_file_or_directory) return true;
++    if(ec || !std::filesystem::is_regular_file(st)) return false;
++    return std::filesystem::remove(path,ec) && !ec;
++}
+ bool EncodeVariableBank(const VariableBank& vars,bool checkpoint,std::vector<uint8_t>& out) {
+     if(vars.size()>65536)return false;
+     std::vector<uint8_t> bytes;
+diff --git a/src/util/save_storage.h b/src/util/save_storage.h
+index 9667f23..6c6ed98 100644
+--- a/src/util/save_storage.h
++++ b/src/util/save_storage.h
+@@ -8,6 +8,7 @@ using VariableBank=std::map<std::string,std::string>;
+ std::string SavePath(const std::string& directory,const std::string& file);
+ bool ReadSaveFile(const std::string& path,std::vector<uint8_t>& bytes);
+ bool WriteSaveFile(const std::string& path,const std::vector<uint8_t>& bytes);
++bool DeleteSaveFile(const std::string& directory,const std::string& file);
+ // ARCV is explicitly a compatibility checkpoint (onLoad reconstructs the
+ // scenario). It is not presented to original engines as a complete BOWS file.
+ bool EncodeVariableBank(const VariableBank& vars,bool checkpoint,std::vector<uint8_t>& out);
+diff --git a/tests/save_regressions.cpp b/tests/save_regressions.cpp
+index 2d0b564..5d19432 100644
+--- a/tests/save_regressions.cpp
++++ b/tests/save_regressions.cpp
+@@ -146,6 +146,26 @@ int main() {
+               "truncated bank rejected");
+     }
+ 
++    // 6) DeleteSaveFile: deletes regular files strictly inside save_dir and rejects escapes
++    {
++        const std::string slot_rel = "save0002.dat";
++        const std::string slot_abs = (dir / slot_rel).string();
++        std::vector<uint8_t> dummy{'S', 'A', 'V', 'E'};
++        Check(artc::WriteSaveFile(slot_abs, dummy), "seed slot for delete");
++        Check(fs::exists(slot_abs), "slot exists before delete");
++        Check(artc::DeleteSaveFile(dir.string(), slot_abs) && !fs::exists(slot_abs),
++              "DeleteSaveFile removes absolute path inside save_dir");
++        Check(artc::DeleteSaveFile(dir.string(), slot_rel),
++              "DeleteSaveFile is idempotent on missing file inside save_dir");
++        const fs::path outside = dir.parent_path() / "artc_save_outside_sentinel.txt";
++        WriteRaw(outside.string(), "KEEP");
++        Check(!artc::DeleteSaveFile(dir.string(), outside.string()) && fs::exists(outside),
++              "DeleteSaveFile refuses external absolute path");
++        Check(!artc::DeleteSaveFile(dir.string(), "../artc_save_outside_sentinel.txt") && fs::exists(outside),
++              "DeleteSaveFile refuses .. traversal");
++        fs::remove(outside);
++    }
++
+     fs::remove_all(dir);
+     if (g_failures) {
+         std::cerr << g_failures << " save regression failure(s)\n";

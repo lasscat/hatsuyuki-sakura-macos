@@ -1,0 +1,77 @@
+From 66911b91f6d30366251098fb5af233ca03458d15 Mon Sep 17 00:00:00 2001
+From: lasscat <68801127+lasscat@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:08:30 -0800
+Subject: [PATCH 06/12] text: skip rasterizing unconfigured fontinit+font
+ layers
+
+---
+ src/script/lua_tags_text.cpp         | 13 +++++++++++++
+ tests/engine_context_regressions.cpp | 17 +++++++++++++++++
+ 2 files changed, 30 insertions(+)
+
+diff --git a/src/script/lua_tags_text.cpp b/src/script/lua_tags_text.cpp
+index fbed00d..751c455 100644
+--- a/src/script/lua_tags_text.cpp
++++ b/src/script/lua_tags_text.cpp
+@@ -60,6 +60,10 @@ bool LuaEngine::TagIndentRaw(lua_State *L) {
+     return true;
+ }
+ 
++static bool HasFontFaceOrGeometry(const std::map<std::string, std::string> &f) {
++    return f.count("face") || f.count("size") || f.count("width") || f.count("height");
++}
++
+ bool LuaEngine::TagFont(const std::string &tag, TagAttrs &m) {
+     if (!compositor_) return false;
+     // [fontdefault] supplies fallbacks for any attribute the tag omits.
+@@ -91,6 +95,7 @@ bool LuaEngine::TagFont(const std::string &tag, TagAttrs &m) {
+     auto hidden = merged.find("show");
+     if (hidden != merged.end() && hidden->second == "none") return true;
+     if (inline_override) return true;
++    if (!HasFontFaceOrGeometry(merged)) return true;
+     auto &slot = [&]() -> std::map<std::string, std::string> & {
+         auto w = merged.find("width");
+         return (w != merged.end() && std::atof(w->second.c_str()) >= 700)
+@@ -231,6 +236,14 @@ bool LuaEngine::TagPrint(const std::string &tag, TagAttrs &m) {
+         const auto& visible = msg_layer_.find("name") != std::string::npos ? font_name_ : font_main_;
+         for (const auto& kv : visible) fr.emplace(kv);
+     }
++    // An explicit [font] tag (e.g. after [fontinit] for an undefined UI font
++    // entry that only sets stack=0, overflow=1) with no face, size, width, or
++    // height — or an explicit non-positive size — has no drawable font geometry.
++    if ((fo != font_of_.end() && !HasFontFaceOrGeometry(fr)) ||
++        (fr.count("size") && std::atof(fr.at("size").c_str()) <= 0.f)) {
++        compositor_->SetText(msg_layer_, "", 0, 0);
++        return true;
++    }
+     const float size =
+         fr.count("size") ? std::atof(fr.at("size").c_str()) : 40.f;
+     if (fr.count("face"))
+diff --git a/tests/engine_context_regressions.cpp b/tests/engine_context_regressions.cpp
+index 443e3d0..6ab63f6 100644
+--- a/tests/engine_context_regressions.cpp
++++ b/tests/engine_context_regressions.cpp
+@@ -199,6 +199,23 @@ int main() {
+         Check(layer != nullptr && layer->text_size == 40.0f,
+               "/font restores layer base font size after inline override");
+     }
++    Check(ctx.lua().DoString(R"(
++        e:tag{'chgmsg', id='ui.unconfigured', layered='0'}
++        e:tag{'fontinit'}
++        e:tag{'font', stack='0', overflow='1'}
++        e:tag{'/chgmsg'}
++        e:tag{'chgmsg', id='ui.unconfigured', layered='1'}
++        e:tag{'rp'}
++        e:tag{'print', data='0.07'}
++        e:tag{'/chgmsg'}
++    )", "unconfigured fontinit+font suppresses fallback text"), "unconfigured UI font print completes cleanly");
++    {
++        const artc::Layer *unconf = nullptr;
++        for (const auto &l : ctx.compositor().Layers())
++            if (l.id == "ui.unconfigured") { unconf = &l; break; }
++        Check(unconf == nullptr || (unconf->text.empty() && unconf->w == 0 && unconf->h == 0),
++              "fontinit + attribute-less font does not rasterize fallback text at origin");
++    }
+     ctx.Shutdown();
+     Check(ctx.Open(dual.string(), "android"), "open dual-os pack as android");
+     Check(ctx.stageW() == 1280 && ctx.stageH() == 720, "android os selects [ANDROID] 1280x720 stage");

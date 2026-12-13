@@ -1,7 +1,7 @@
 {
   "project": "Hatsuyuki Sakura (2024 FHD) Native Apple Silicon macOS Port",
   "schema_version": 1,
-  "last_updated": "2026-12-12T19:55:00-08:00",
+  "last_updated": "2026-12-12T21:05:00-08:00",
   "current_phase": "completed",
   "phases": {
     "phase_0_workspace_toolchain": {
@@ -61,6 +61,17 @@
         "verify_save_load_backlog_persistence": true,
         "verify_fullscreen_retina_and_repo_cleanliness": true
       }
+    },
+    "phase_6_polish_and_broad_qa": {
+      "status": "completed",
+      "milestones": {
+        "fix_config_stacked_numeric_readouts": true,
+        "bundle_self_contained_arm64_ffmpeg_dylibs": true,
+        "verify_live_movie_dat_and_ogv_alpha_mask_playback": true,
+        "verify_multilanguage_config_and_sample_text": true,
+        "verify_full_save_overwrite_delete_qsave_qload_lifecycle": true,
+        "verify_deep_chapter1_skip_sprites_and_macos_shell": true
+      }
     }
   },
   "environment": {
@@ -89,7 +100,14 @@
       "patches/0002-render-translate-DX9-FX-HLSL-shaders-to-GLSL.patch",
       "patches/0003-core-select-system.ini-stage-section-matching-active.patch",
       "patches/0004-text-add-get_message_layer_width-multi-font-glyph-ca.patch",
-      "patches/0005-video-allow-ASF-demuxer-in-FFmpeg-format_whitelist-f.patch"
+      "patches/0005-video-allow-ASF-demuxer-in-FFmpeg-format_whitelist-f.patch",
+      "patches/0006-text-skip-rasterizing-unconfigured-fontinit-font-lay.patch",
+      "patches/0007-video-support-paired-_m.ogv-alpha-masks-0-byte-Theor.patch",
+      "patches/0008-render-fire-lytween-handler-calllua-callbacks-on-nat.patch",
+      "patches/0009-save-implement-file-command-delete-confined-to-save-.patch",
+      "patches/0010-save-omit-ephemeral-save-directory-thumbnails-from-c.patch",
+      "patches/0011-script-clear-stale-waits-when-AsbRunner-Jump-transfe.patch",
+      "patches/0012-input-implement-command-skip-skip-exec-command-skip-.patch"
     ],
     "selected_graphics_backend": "DESKTOP_GL (verified with 20/20 HLSL shaders compiling cleanly and Retina HiDPI scaling)",
     "selected_audio_backend": "APPLE",
@@ -179,8 +197,57 @@
       "summary": "Inline [font face=...]...[/font] wiped shared glyph atlas (corrupting speaker name) and failed to restore base font",
       "status": "fixed_in_phase_3",
       "notes": "Discovered via visual inspection of Chapter 1 dialogue snapshots. Fixed in patches/0004: Compositor caches multiple loaded fonts keyed by font_id in GlyphAtlas::Key without calling DropGlyphGl(), LuaEngine pushes/pops per-layer font overrides on inline [font]/[/font], and '/font' is wired in lua_tag_dispatch.cpp. Verified crisp speaker names and restored 40px body font after inline italics."
+    },
+    {
+      "id": "Q010",
+      "severity": "resolved",
+      "summary": "Unconfigured Config slider readout layers (500.ct.tx01-03) rendered stacked fallback text at (0,0)",
+      "status": "fixed_in_phase_6",
+      "notes": "sigconf.lua configures confno01-03 which are absent from lang.font in 2024 FHD tables, emitting [font stack=0 overflow=1] with no face/size/width/height. Fixed in patches/0006 by skipping rasterization for explicitly [font]-styled layers without face/size/width/height + regression test in engine_context_regressions.cpp; verified clean Config System/Sound snapshots."
+    },
+    {
+      "id": "Q011",
+      "severity": "resolved",
+      "summary": "In-archive .ogv effects failed on 0-byte Theora packets, extensionless paths, and paired *_m.ogv alpha masks",
+      "status": "fixed_in_phase_6",
+      "notes": "Fixed in patches/0007 (skip 0-byte duplicate Theora packets in VideoDecoder, auto-pair *_m.ogv luma-to-alpha masks in VideoPlayer, resolve extensionless .ogv paths like mov_avant_title_en, and support [wait video=...]) with synthetic regressions in video_decoder_regressions.cpp. Visually verified live playback of hatuyuki_op_en.dat, ed_aya_en.dat, ef_ghost01a.ogv+_m.ogv, ef_scene_black.ogv+_m.ogv, and mov_avant_title_en with zero errors."
+    },
+    {
+      "id": "Q012",
+      "severity": "resolved",
+      "summary": "lytween handler=calllua callbacks never fired, leaving Config sample text static",
+      "status": "fixed_in_phase_6",
+      "notes": "Fixed in patches/0008 (Compositor collects naturally completed calllua tween callbacks without letting async callback timers block eqwait, and LuaEngine invokes them in RunEnterFrame) + regression in engine_context_regressions.cpp; visually verified animated Config sample text across en/ja/cn/tw."
+    },
+    {
+      "id": "Q013",
+      "severity": "resolved",
+      "summary": "Deleting a save slot left orphaned .dat/.png files on disk because [file command=delete] was unimplemented",
+      "status": "fixed_in_phase_6",
+      "notes": "Fixed in patches/0009 (DeleteSaveFile confined strictly inside save_dir_ + TagFile dispatch) with path-traversal regressions in save_regressions.cpp; verified live Save UI deletion removes both .dat and .png."
+    },
+    {
+      "id": "Q014",
+      "severity": "resolved",
+      "summary": "Save checkpoints captured ephemeral Save-UI thumbnail layers referencing other slots' PNGs, breaking Load after deleting another slot",
+      "status": "fixed_in_phase_6",
+      "notes": "Fixed in patches/0010 (Compositor::CaptureScene omits layers whose image path resolves inside save_directory_) + regression in engine_context_regressions.cpp; verified Save Slot 1 -> Save Slot 2 -> Overwrite Slot 1 -> Delete Slot 2 -> Cold Relaunch -> Load Slot 1 from Title succeeds cleanly."
+    },
+    {
+      "id": "Q015",
+      "severity": "resolved",
+      "summary": "Quick Load (F5) paused on black zzamask until a phantom click because AsbRunner::Jump retained the stale ClickWait restored by ResetStack()",
+      "status": "fixed_in_phase_6",
+      "notes": "Fixed in patches/0011 (AsbRunner::Jump/JumpTo clears active waits via SuspendWait when transferring control, restoring on load error) + regression in asb_runner_regressions.cpp; verified F5 Quick Load immediately restores scene, message box, text, and voice with zero extra clicks."
+    },
+    {
+      "id": "Q016",
+      "severity": "resolved",
+      "summary": "Command Skip (F3 / [skip] / [exec command=skip]) and Ctrl-hold Skip (role 14) were not implemented",
+      "status": "fixed_in_phase_6",
+      "notes": "Fixed in patches/0012 (TagSkip, exec command=skip, role-14 controlskip polling, status.commandskip/status.controlskip, oncommandskip/oncontrolskip events, and IsWaiting advancement) + regressions in runtime_regressions.cpp; verified live F3 Skip racing through 270+ Chapter 1 lines, standing sprites, snow effects, and clean tap stop."
     }
   ],
   "blockers": [],
-  "next_action": "Port complete (Phases 0-5 verified). Ready for interactive playtesting or optional distribution packaging."
+  "next_action": "Phases 0-6 complete with self-contained arm64 .app packaging and 12 exported engine patches (37/37 ctest passing). Ready for end-to-end human playtesting."
 }

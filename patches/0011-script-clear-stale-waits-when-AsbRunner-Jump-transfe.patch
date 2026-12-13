@@ -1,0 +1,77 @@
+From 7bbbfe00fecac4db6630ddf38f4a3e1e9f194b14 Mon Sep 17 00:00:00 2001
+From: lasscat <68801127+lasscat@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:44:28 -0800
+Subject: [PATCH 11/12] script: clear stale waits when AsbRunner::Jump
+ transfers control
+
+---
+ src/script/asb_parser.cpp        | 11 ++++++++++-
+ tests/asb_runner_regressions.cpp | 26 ++++++++++++++++++++++++++
+ 2 files changed, 36 insertions(+), 1 deletion(-)
+
+diff --git a/src/script/asb_parser.cpp b/src/script/asb_parser.cpp
+index d1df4c3..06146bd 100644
+--- a/src/script/asb_parser.cpp
++++ b/src/script/asb_parser.cpp
+@@ -172,7 +172,13 @@ bool AsbRunner::Jump(const std::string &file, const std::string &label) {
+         return false;
+     }
+     Log(kLogInfo, "asb: load " + file + " label=" + label);
+-    if (!Load(image, label)) return false;
++    // Transferring control via jump replaces the active context; clear any wait
++    // left over from a prior script or unwound return frame (restore on load error).
++    const auto prev_wait = lua_ ? lua_->SuspendWait() : LuaEngine::WaitState{};
++    if (!Load(image, label)) {
++        if (lua_) lua_->RestoreWait(prev_wait);
++        return false;
++    }
+     current_file_ = file;
+     IndexLoadedLabels();
+     return true;
+@@ -543,6 +549,9 @@ void AsbRunner::JumpTo(const std::string &label) {
+     ++flow_revision_;
+     // A jump re-enters execution (estag chains call the same script again
+     // after an earlier [return] halted it — see AsbRunner::Jump's cache path).
++    // Clear any stale wait restored by an unwound return frame (e.g.
++    // ResetStack() before jumping to main_blj after quick-load).
++    if (lua_) lua_->SuspendWait();
+     halted_ = false;
+     pc_pending_ = false;
+     // [script file=...] without a label starts the file over. Keep the parsed
+diff --git a/tests/asb_runner_regressions.cpp b/tests/asb_runner_regressions.cpp
+index f482367..6dc4c6b 100644
+--- a/tests/asb_runner_regressions.cpp
++++ b/tests/asb_runner_regressions.cpp
+@@ -823,6 +823,32 @@ int main() {
+               "failed synchronous call preserves the caller cursor, stack and wait");
+     }
+ 
++    // ---- 16) explicit jump clears stale wait restored by Return() (ResetStack + jump) ----
++    {
++        artc::LuaEngine lua;
++        Check(lua.Init(&packs, ini, "android", 1280, 720), "lua init (jump clears wait)");
++        artc::AsbRunner runner;
++        runner.SetPackSource(&packs);
++        runner.SetLuaEngine(&lua);
++        lua.SetScriptRunner(&runner);
++        Check(runner.Jump("same.iet", "start"), "load same.iet for return+jump");
++        lua.SetWaiting(true);
++        // Simulate quick-save while click-waiting, then entering a callee,
++        // unwinding with ResetStack() (Return restores the click-wait), and
++        // immediately jumping to the resume label.
++        Check(runner.Call("emain.iet", "start"), "call callee while waiting");
++        Check(!lua.IsWaiting(), "call suspends caller click-wait");
++        Check(runner.Return(), "ResetStack return restores caller wait");
++        Check(lua.IsWaiting(), "returned frame restored saved click-wait");
++        Check(runner.Jump("same.iet", "target"), "same-file jump after ResetStack");
++        Check(!lua.IsWaiting() && !runner.Halted(),
++              "same-file jump clears stale click-wait so target runs immediately");
++        lua.SetWaiting(true);
++        Check(runner.Jump("emain.iet", "start"), "cross-file jump while waiting");
++        Check(!lua.IsWaiting() && !runner.Halted(),
++              "cross-file jump clears stale click-wait");
++    }
++
+     fs::remove_all(dir);
+     if (g_failures) {
+         std::cerr << g_failures << " asb runner regression failure(s)\n";

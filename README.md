@@ -8,23 +8,22 @@ A native **Apple Silicon (`arm64`) macOS `.app` port** of **Hatsuyuki Sakura (20
 
 ## Current Status & Playability
 
-**Status:** **Playable (Phases 0–5 complete; full start-to-finish route playtest in progress)**
+**Status:** **Playable (Phases 0–6 complete; self-contained `arm64` `.app` verified through broad QA; full start-to-finish route playtesting welcome)**
 
 | Subsystem | Status | Notes |
 | :--- | :---: | :--- |
-| **Apple Silicon Native (`arm64`)** | Verified | Pure `arm64` Mach-O executable + `arm64` Homebrew FFmpeg; zero Rosetta 2, zero Wine |
-| **Boot, Logos & Language Select** | Verified | All 6 `.pfs` volumes (`23,479` files), `ja`/`en`/`cn`/`tw` selector, `1920×1080` FHD stage |
-| **Graphics & Shaders** | Verified | All 20 DX9 FX `.hlsl` shaders compile cleanly on macOS OpenGL 2.1; Retina HiDPI + 16:9 letterboxing |
-| **Dialogue & Typography** | Verified | Crisp FHD text, dynamic speaker-name underlines, multi-font caching & inline `[font]` restore |
-| **Audio (BGM / Voices / SE)** | Verified | Native Apple AudioUnit (48 kHz stereo); pauses cleanly on minimize, hide, and sleep |
-| **Backlog, Config & Input** | Verified | Full mouse/trackpad scroll, keyboard shortcuts (`F1`–`F12`, `Ctrl` skip, `Esc`, `Space`, arrows) |
-| **Save / Load Persistence** | Verified | Saves, thumbnails, and `system.dat` persist in `~/Library/Application Support/HatsuyukiSakura/` (`0700`) |
-| **OP / ED / Effect Movies (`.dat`)** | Decodes cleanly | ASF (`wmv3` + `wmav2`/`wmapro`/`wmalossless`) decoding fixed (`patches/0005`); full real-time watch-through still needs human playtesting |
-| **Full-Game Completion** | Needs playtesting | Verified through boot, title, Chapter 1, UI, and save/load; later chapters, map/branching UI, extra galleries, and in-archive `.ogv` mask effects have not yet been played end-to-end |
+| **Apple Silicon Native (`arm64`)** | Verified | Pure `arm64` Mach-O executable + 16 self-contained bundled `arm64` FFmpeg/codec dylibs (zero `/opt/homebrew` runtime deps, zero Rosetta 2, zero Wine) |
+| **Boot, Logos & Language Select** | Verified | All 6 `.pfs` volumes (`23,479` files), `ja`/`en`/`cn`/`tw` selector + Config switching & persistence, `1920×1080` FHD stage |
+| **Graphics, Sprites & Shaders** | Verified | All 20 DX9 FX `.hlsl` shaders compile cleanly on macOS OpenGL 2.1; Retina HiDPI + 16:9 letterboxing; standing character sprites (`:fg/`), CGs, and snow particle effects verified across 270+ Chapter 1 lines |
+| **Dialogue & Typography** | Verified | Crisp FHD text (`en`/`ja`/`cn`/`tw`), dynamic speaker-name underlines, multi-font caching & inline `[font]` restore, clean Config screen layout + animated sample text |
+| **Audio (BGM / Voices / SE)** | Verified | Native Apple AudioUnit (48 kHz stereo); BGM/voice/SE volume & mute controls, Voice Replay (`F1`) + Backlog voice replay button, clean pause on minimize/hide/sleep |
+| **Backlog, Config & Input** | Verified | Full mouse/trackpad scroll, sliders/checkboxes, Auto (`F2`), Command Skip (`F3`), Ctrl-hold Skip, Hide UI (`Space`/`F11`), Pause (`Esc`), and keyboard shortcuts (`F1`–`F12`) |
+| **Save / Load / Delete Lifecycle** | Verified | Atomic Manual Save (`F6`), Quick Save (`F4`), Overwrite, true disk Delete (`[file command=delete]`), Quick Load (`F5`), and Title Load after cold relaunch under `~/Library/Application Support/HatsuyukiSakura/` (`0700`) |
+| **OP / ED / Effect Movies (`.dat` & `.ogv`)** | Verified | Live in-engine playback of `movie/*.dat` (ASF `wmv3` + `wmav2`/`wmapro` AudioUnit audio + `Esc`/click skip) and paired `*_m.ogv` alpha-mask & extensionless `.ogv` archive videos with zero black boxes or leaks |
+| **Full-Game Completion** | Needs human playtest | Broad QA verified through boot, title, Config, multi-language, movies/alpha `.ogv`, full Save/Load/Delete lifecycle, and 270+ Chapter 1 lines; later chapters, map/branching UI, and extra galleries have not yet been played end-to-end |
 
-### Known Minor Issues
-- **Config screen numeric readouts:** The small speed-value numbers (`0.07` / `0.30` / `1.00`) currently render stacked in the top-left corner instead of next to their sliders (cosmetic only; sliders remain usable).
-- **Homebrew FFmpeg runtime dependency:** The built `.app` links dynamically to `/opt/homebrew/opt/ffmpeg/lib/libav*.dylib`, so Homebrew `ffmpeg` must be installed on the Mac running the app.
+### Known Issues
+- None blocking; full start-to-finish playtesting of later chapters, branching/map UI, and Extra galleries has not yet been completed.
 
 ---
 
@@ -81,6 +80,14 @@ cmake -G Ninja \
 
 cmake --build build/app -j"$(sysctl -n hw.ncpu)"
 codesign --force --deep --sign - "build/app/Hatsuyuki Sakura.app"
+```
+
+#### (Optional) Make `Hatsuyuki Sakura.app` Self-Contained / Portable
+
+To copy the Homebrew `arm64` FFmpeg dylibs and all transitive dependencies into `Hatsuyuki Sakura.app/Contents/Frameworks/`, rewrite install names to `@executable_path/../Frameworks` / `@loader_path`, and re-sign the bundle so it runs on any Apple Silicon Mac without Homebrew installed:
+
+```zsh
+./app/scripts/bundle_dylibs.sh "build/app/Hatsuyuki Sakura.app"
 ```
 
 ### Step 5 — Launch & Play
@@ -142,6 +149,13 @@ All game-specific fixes are kept cleanly isolated from upstream `SIRENA-Core/art
 3. **`0003`** — `EngineContext::StageInt` selects the `system.ini` resolution section matching active `os_id` (`[WINDOWS]` → `1920×1080`).
 4. **`0004`** — `get_message_layer_width` for dynamic speaker-name underlines, multi-font `GlyphAtlas` caching keyed by `font_id`, and inline `[font]...[/font]` stack restoration.
 5. **`0005`** — Adds `asf` to `VideoDecoder`'s FFmpeg `format_whitelist` so Microsoft ASF (`wmv3` + `wmav2`/`wmapro`/`wmalossless`) `movie/*.dat` OP/ED movies decode natively.
+6. **`0006`** — Skips rasterizing unconfigured `fontinit`+`font` layers (fixes stacked top-left Config slider readout numbers).
+7. **`0007`** — Supports paired `*_m.ogv` alpha-mask streams, 0-byte Theora duplicate-frame packets, extensionless `.ogv` video lookup (`mov_avant_title_en`), and `[wait video=...]`.
+8. **`0008`** — Fires `lytween handler=calllua` callbacks on natural completion (animates Config sample text without blocking UI input).
+9. **`0009`** — Implements `[file command=delete]` confined safely to `save_dir_` so deleting save slots removes `.dat`/`.png` from disk.
+10. **`0010`** — Omits ephemeral save-directory thumbnails from `CaptureScene()` checkpoints so deleting one slot cannot break loading another.
+11. **`0011`** — Clears stale restored waits in `AsbRunner::Jump`/`JumpTo` so Quick Load (`ResetStack()` + `[jump label=main_blj]`) resumes immediately without a phantom click.
+12. **`0012`** — Implements command Skip (`[skip]` + `[exec command=skip]`, `F3`) and Ctrl-hold Skip (`keyconfig role=14`) with status variables and callbacks.
 
 ### Running Upstream Regression Tests
 

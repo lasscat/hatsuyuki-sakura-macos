@@ -1,0 +1,82 @@
+From d547489b6efda78b606dfcce4dcd41950f573f89 Mon Sep 17 00:00:00 2001
+From: lasscat <68801127+lasscat@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:30:13 -0800
+Subject: [PATCH 10/12] save: omit ephemeral save-directory thumbnails from
+ checkpoint scenes
+
+---
+ src/render/compositor.cpp            | 15 +++++++++++++--
+ tests/engine_context_regressions.cpp | 27 +++++++++++++++++++++++++++
+ 2 files changed, 40 insertions(+), 2 deletions(-)
+
+diff --git a/src/render/compositor.cpp b/src/render/compositor.cpp
+index 32a9585..fa3f940 100644
+--- a/src/render/compositor.cpp
++++ b/src/render/compositor.cpp
+@@ -2443,7 +2443,7 @@ bool Compositor::LoadImage(const std::string &id, const std::string &file) {
+     std::string resolved;
+     for (const char *ext : kExtensions) {
+         resolved = file + ext;
+-        if (packs_->Read(resolved, bytes)) break;
++        if (packs_->Read(resolved, bytes) || ReadSaveFile(SavePath(save_directory_, resolved), bytes)) break;
+     }
+     if (bytes.empty()) {
+         Log(kLogWarn, "lyc: image not found: " + file);
+@@ -2758,7 +2758,18 @@ bool Compositor::CaptureScene(std::vector<SavedCommand>& output, std::string& er
+             return CheckpointError(error, "pixel-only scene layer is unsupported");
+         }
+         if (!layer.source_file.empty()) {
+-            next.push_back({"lyc", {{"id", layer.id}, {"file", layer.source_file}}});
++            // Ephemeral save-slot thumbnails loaded from save_directory_ (e.g.
++            // Save UI slot previews on layer 500.*) are not part of the game's
++            // pack assets; embedding them in checkpoints couples unrelated save
++            // slots (deleting slot B breaks loading slot A) and leaks host paths.
++            const bool is_ephemeral_save_thumb =
++                !save_directory_.empty() &&
++                !SavePath(save_directory_, layer.source_file).empty() &&
++                (!packs_ || (!packs_->Exists(layer.source_file) &&
++                             !packs_->Exists(layer.source_file + ".png")));
++            if (!is_ephemeral_save_thumb) {
++                next.push_back({"lyc", {{"id", layer.id}, {"file", layer.source_file}}});
++            }
+         }
+ 
+         SavedCommand props{"lyprop", layer.effect.parameters};
+diff --git a/tests/engine_context_regressions.cpp b/tests/engine_context_regressions.cpp
+index 0564037..8b10a63 100644
+--- a/tests/engine_context_regressions.cpp
++++ b/tests/engine_context_regressions.cpp
+@@ -236,6 +236,33 @@ int main() {
+               "assert(tween_done_count == 1 and tween_cancelled_count == 0, 'only completed lytween fired calllua')",
+               "verify lytween calllua"),
+           "completed lytween fires handler=calllua while lytweendel suppresses it");
++    // Deleting another save slot's thumbnail must not invalidate a checkpoint saved while
++    // that thumbnail was visible on the Save UI.
++    {
++        const auto save_dir = root / "saves-thumb-check";
++        fs::create_directories(save_dir);
++        ctx.compositor().SetSaveDirectory(save_dir.string());
++        const auto thumb = save_dir / "save0002.png";
++        // Minimal 1x1 RGBA PNG for synthetic Save UI thumbnail.
++        static const uint8_t kTinyPng[] = {
++            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
++            0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
++            0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
++            0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0,
++            0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0x00, 0x00,
++            0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82
++        };
++        { std::ofstream out(thumb, std::ios::binary); out.write(reinterpret_cast<const char*>(kTinyPng), sizeof(kTinyPng)); }
++        ctx.compositor().DeleteLayer("msg.name");
++        Check(ctx.compositor().LoadImage("500.thumb2", (save_dir / "save0002").string()),
++              "load ephemeral save thumbnail into UI layer");
++        std::vector<artc::SavedCommand> captured;
++        std::string err;
++        Check(ctx.compositor().CaptureScene(captured, err), "capture scene while save thumbnail visible");
++        fs::remove(thumb);
++        Check(ctx.compositor().ValidateScene(captured, err),
++              "captured scene stays valid after unrelated save thumbnail is deleted");
++    }
+     ctx.Shutdown();
+     Check(ctx.Open(dual.string(), "android"), "open dual-os pack as android");
+     Check(ctx.stageW() == 1280 && ctx.stageH() == 720, "android os selects [ANDROID] 1280x720 stage");

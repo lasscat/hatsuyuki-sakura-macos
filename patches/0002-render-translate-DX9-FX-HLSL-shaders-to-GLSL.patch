@@ -1,7 +1,7 @@
 From c69ee562d8601bbad21df8b3330ae86fdce4324a Mon Sep 17 00:00:00 2001
 From: lasscat <68801127+lasscat@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 19:38:25 -0800
-Subject: [PATCH 2/5] render: translate DX9 FX HLSL shaders to GLSL
+Subject: [PATCH 02/12] render: translate DX9 FX HLSL shaders to GLSL
 
 ---
  src/render/hlsl_glsl.cpp        | 225 ++++++++++++++++++++++++++++++--
