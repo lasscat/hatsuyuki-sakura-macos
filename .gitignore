@@ -11,6 +11,9 @@ game/
 # Local-only runbook
 STEPS.md
 
+# Local upstream checkout (pinned SHA in project_state.json; diffs exported to patches/)
+third_party/artemis-compat/
+
 # Build artifacts, diagnostics & OS clutter
 build/
 diagnostics/

@@ -1,27 +1,27 @@
 {
   "project": "Hatsuyuki Sakura (2024 FHD) Native Apple Silicon macOS Port",
   "schema_version": 1,
-  "last_updated": "2026-12-12T19:16:00-08:00",
-  "current_phase": "phase_0_ready",
+  "last_updated": "2026-12-12T19:25:00-08:00",
+  "current_phase": "phase_2_ready",
   "phases": {
     "phase_0_workspace_toolchain": {
-      "status": "pending",
+      "status": "completed",
       "milestones": {
-        "verify_toolchain_and_ffmpeg_pkgconfig": false,
-        "create_workspace_scaffolding_and_gitignore": false,
-        "clone_artemis_compat": false,
-        "build_artc_and_tests_with_ffmpeg_and_apple_audio": false,
-        "ctest_100_percent_pass": false
+        "verify_toolchain_and_ffmpeg_pkgconfig": true,
+        "create_workspace_scaffolding_and_gitignore": true,
+        "clone_artemis_compat": true,
+        "build_artc_and_tests_with_ffmpeg_and_apple_audio": true,
+        "ctest_100_percent_pass": true
       }
     },
     "phase_1_game_recon": {
-      "status": "pending",
+      "status": "completed",
       "milestones": {
-        "verify_and_list_all_pfs_volumes": false,
-        "check_patch_chain_gap_handling": false,
-        "inspect_system_ini_and_boot_scripts": false,
-        "inspect_movie_dat_codecs": false,
-        "audit_dll_hooks_shaders_and_emote": false
+        "verify_and_list_all_pfs_volumes": true,
+        "check_patch_chain_gap_handling": true,
+        "inspect_system_ini_and_boot_scripts": true,
+        "inspect_movie_dat_codecs": true,
+        "audit_dll_hooks_shaders_and_emote": true
       }
     },
     "phase_2_baseline_boot": {
@@ -82,7 +82,7 @@
   "upstream": {
     "repo_url": "https://github.com/SIRENA-Core/artemis-compat.git",
     "local_path": "third_party/artemis-compat",
-    "pinned_commit": null,
+    "pinned_commit": "f5b0c73ab23d8403294e73a4a35e0d4d8e3db026",
     "patch_branch": "port/hatsuyuki-sakura",
     "selected_graphics_backend": "DESKTOP_GL (tentative; ANGLE/GLES fallback if needed)",
     "selected_audio_backend": "APPLE",
@@ -107,45 +107,59 @@
     "loose_files": [
       "system/extend/auth.lua (0 bytes)"
     ],
-    "movie_dir_summary": "movie/*.dat (multi-language OP/ED variants; container/codec not yet inspected)"
+    "movie_dir_summary": "42 files in movie/ (40 .dat + 2 .mp4): all unobfuscated Microsoft ASF (wmv3 video + wmav2/wmalossless audio, plus video-only ED segments)"
   },
   "discovered_quirks": [
     {
       "id": "Q001",
-      "severity": "investigate_phase_1",
+      "severity": "resolved",
       "summary": "Non-contiguous .pfs patch volume numbering (.000, .001, then .010, .011, .012)",
-      "status": "unverified",
-      "notes": "Verify in Phase 1 whether artemis-compat PackManager stops scanning at .002 or discovers all numeric suffixes."
+      "status": "verified_ok",
+      "notes": "All 6 volumes (23,479 total files) verify cleanly with auto-derived pf8 keys. PackManager::OpenChain scans indices 000..063 skipping gaps, so .010/.011/.012 are mounted natively."
     },
     {
       "id": "Q002",
-      "severity": "investigate_phase_1",
-      "summary": "0-byte loose override file at system/extend/auth.lua",
-      "status": "unverified",
-      "notes": "Verify whether loose-file precedence in PackManager properly overrides any archived system/extend/auth.lua when file size is 0 bytes."
+      "severity": "high",
+      "summary": "0-byte loose override file at system/extend/auth.lua shadowed by archived auth.lua",
+      "status": "confirmed_engine_defect",
+      "notes": "hatsuyuki.pfs ships script.ini (steam=on) + system/extend/auth.lua (4,931 B) + steam.lua (6,314 B). system/init.lua runs if isFile(auth.lua) then include + authentication(). Upstream PackManager checks packs before loose files, so it will execute archived Steam auth and exit. Patch PackManager in Phase 3 so loose files take precedence and 0-byte loose files act as tombstones returning false for Exists/Read."
     },
     {
       "id": "Q003",
-      "severity": "investigate_phase_1",
+      "severity": "low",
       "summary": "Windows extension DLLs present (artemissteam64.dll, steam_api64.dll, iarsys64.dll, d3dcompiler_47.dll)",
-      "status": "unverified",
-      "notes": "Audit Lua scripts in Phase 1 for e:dll or Steam/iarsys calls that may need clean macOS stubs."
+      "status": "audited",
+      "notes": "artemissteam64.dll/steam_api64.dll are only called from steam.lua (bypassed once Q002 is fixed). iarsys64.dll is called via callnative in boot.lua (safe empty-version fallback when callnative is unhandled; startup_fullscreen is unset). d3dcompiler_47.dll is unused by Lua. Confirm zero runtime errors in Phase 2."
     },
     {
       "id": "Q004",
-      "severity": "investigate_phase_1",
-      "summary": "Movies stored as movie/*.dat",
-      "status": "unverified",
-      "notes": "Inspect with file/xxd/ffprobe in Phase 1 to determine actual container/codec and whether headers are obfuscated."
+      "severity": "low",
+      "summary": "Movies stored as movie/*.dat plus in-archive .ogv effects",
+      "status": "verified_ok",
+      "notes": "All 42 movie/* files are unobfuscated Microsoft ASF (wmv3 1920x1080/1280x720 yuv420p + wmav2/wmalossless 48kHz stereo, up to 447 MB). 54 in-archive .ogv (+ _m.ogv masks) are Ogg Theora; audio is Ogg Vorbis; zero E-mote/PSB assets exist. Monitor RAM usage of TagVideo buffering large .dat files in Phase 2/3."
     },
     {
       "id": "Q005",
-      "severity": "investigate_phase_0",
+      "severity": "resolved",
       "summary": "Homebrew FFmpeg API compatibility",
-      "status": "unverified",
-      "notes": "Confirm artemis-compat compiles cleanly with ARTC_HAS_FFMPEG=1 against Homebrew FFmpeg headers during Phase 0."
+      "status": "verified_ok",
+      "notes": "Verified in Phase 0: ARTC_FFMPEG_FOUND=1 and ARTC_HAS_FFMPEG=1 compiled cleanly against Homebrew FFmpeg; 37/37 ctest suites passed including video_decoder_regressions and apple_audio_regressions."
+    },
+    {
+      "id": "Q006",
+      "severity": "high",
+      "summary": "DX9 HLSL shaders in system/shader/pc/*.hlsl exceed upstream hlsl_glsl.cpp translator",
+      "status": "likely_defect_verify_phase_2",
+      "notes": "shader_init() loads 20 DX9 HLSL files (void vs, void ps with out float4 result : COLOR0, sampler_state, technique technique0) when s.windowsfeaturelevel != 45056. Upstream hlsl_glsl.cpp only translates simple float4 ps() fragments. Confirm GLSL compile behavior in Phase 2 and patch translator in Phase 3."
     }
   ],
-  "blockers": [],
-  "next_action": "Execute Phase 0: verify pkg-config FFmpeg discovery, scaffold workspace directories, clone SIRENA-Core/artemis-compat into third_party/artemis-compat, build artc + tests, and run ctest."
+  "blockers": [
+    {
+      "id": "B001",
+      "quirk_id": "Q002",
+      "summary": "Upstream PackManager checks .pfs packs before loose files, causing archived Steam auth.lua to run instead of honoring the 0-byte loose tombstone at system/extend/auth.lua.",
+      "planned_phase": "phase_3_compat_fixes"
+    }
+  ],
+  "next_action": "Execute Phase 2: build artemis-mac with Apple AudioUnit + FFmpeg, run artc drive headless smoke test and scripted artemis-mac snapshots against <GAME_DIR>, and finalize the Phase 3 defect matrix."
 }
