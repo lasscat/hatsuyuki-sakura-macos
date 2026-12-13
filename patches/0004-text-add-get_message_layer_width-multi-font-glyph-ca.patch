@@ -1,0 +1,411 @@
+From 2accc4b77af89ca7fff69080255d32f553ed5d69 Mon Sep 17 00:00:00 2001
+From: lasscat <68801127+lasscat@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 19:38:25 -0800
+Subject: [PATCH 4/4] text: add get_message_layer_width, multi-font glyph
+ cache, and /font restore
+
+---
+ src/render/compositor.cpp            | 64 +++++++++++++++++++++-------
+ src/render/compositor.h              | 16 ++++++-
+ src/render/glyph_atlas.h             |  4 +-
+ src/script/lua_engine.h              |  1 +
+ src/script/lua_tag_dispatch.cpp      |  1 +
+ src/script/lua_tags_text.cpp         | 28 ++++++++++--
+ src/script/lua_tags_var.cpp          |  5 +++
+ tests/engine_context_regressions.cpp | 30 +++++++++++++
+ tests/glyph_atlas_regressions.cpp    |  8 +++-
+ 9 files changed, 134 insertions(+), 23 deletions(-)
+
+diff --git a/src/render/compositor.cpp b/src/render/compositor.cpp
+index ac6f9fb..a7bb839 100644
+--- a/src/render/compositor.cpp
++++ b/src/render/compositor.cpp
+@@ -515,6 +515,12 @@ bool Compositor::HomeLayerToTextPen(const std::string& text_id,
+     return true;
+ }
+ 
++int Compositor::GetTextWidth(const std::string& id) const {
++    for (const auto& l : layers_)
++        if (l.id == id) return l.text_width;
++    return 0;
++}
++
+ std::string Compositor::HitLayer(float x, float y) const {
+     std::vector<const Layer*> sorted;DrawOrderScratch scratch;
+     BuildDrawList(sorted,scratch);
+@@ -1434,26 +1440,45 @@ void Compositor::LoadMask(const std::string& file) {
+ bool Compositor::LoadFont(const std::string &file) {
+     if (!gl_ready_ || !packs_) return false;
+     if (font_ready_ && file == font_path_) return true;
++    if (auto it = fonts_.find(file); it != fonts_.end()) {
++        font_path_ = file;
++        font_info_ = it->second.info.get();
++        current_font_id_ = it->second.id;
++        font_ready_ = true;
++        return true;
++    }
+     std::vector<uint8_t> data;
+     if (!packs_->Read(file, data)) {
+         Log(kLogWarn, "font not found in packs: " + file);
+         return false;
+     }
+-    auto *info = new stbtt_fontinfo;
++    auto *raw_info = new stbtt_fontinfo;
++    std::shared_ptr<void> info_owner(
++        raw_info, [](void *p) { delete static_cast<stbtt_fontinfo *>(p); });
+     const int offset = stbtt_GetFontOffsetForIndex(data.data(), 0);
+-    if (offset < 0 || !stbtt_InitFont(info, data.data(), offset)) {
++    if (offset < 0 || !stbtt_InitFont(raw_info, data.data(), offset)) {
++        Log(kLogError, "font init failed: " + file);
++        return false;
++    }
++    CachedFont cached;
++    cached.id = next_font_id_++;
++    cached.data = std::move(data);
++    cached.info = std::move(info_owner);
++    // Point stbtt_fontinfo at the moved buffer inside the map node.
++    const int moved_offset = stbtt_GetFontOffsetForIndex(cached.data.data(), 0);
++    if (moved_offset < 0 ||
++        !stbtt_InitFont(static_cast<stbtt_fontinfo *>(cached.info.get()),
++                        cached.data.data(), moved_offset)) {
+         Log(kLogError, "font init failed: " + file);
+-        delete info;
+         return false;
+     }
+-    delete static_cast<stbtt_fontinfo *>(font_info_);
+-    font_data_ = std::move(data);
++    const size_t bytes = cached.data.size();
++    auto [it, _] = fonts_.emplace(file, std::move(cached));
+     font_path_ = file;
+-    font_info_ = info;
++    font_info_ = it->second.info.get();
++    current_font_id_ = it->second.id;
+     font_ready_ = true;
+-    // Glyph indices belong to the previous face — cached cells are stale.
+-    DropGlyphGl();
+-    Log(kLogInfo, "font loaded: " + file + " (" + std::to_string(font_data_.size()) + " B)");
++    Log(kLogInfo, "font loaded: " + file + " (" + std::to_string(bytes) + " B)");
+     return true;
+ }
+ 
+@@ -1490,6 +1515,7 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
+             l.text_size = 0; l.text_color = 0; l.text_wrap_width = 0;
+             l.text_style.clear(); l.text_ruby.clear();
+             l.text_pen_x = l.text_pen_y = 0;
++            l.text_width = 0;
+             if (l.texture) glDeleteTextures(1, &l.texture);
+             l.texture = 0;
+             l.tex_w = l.tex_h = 0;
+@@ -1695,8 +1721,9 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
+         }
+     }
+     const int n_lines = static_cast<int>(line_w.size());
+-    int tex_w = 0;
+-    for (int w : line_w) tex_w = w > tex_w ? w : tex_w;
++    int max_line_w = 0;
++    for (int w : line_w) max_line_w = w > max_line_w ? w : max_line_w;
++    int tex_w = max_line_w;
+     if (wrapWidth > 0) tex_w = std::max(tex_w, static_cast<int>(std::ceil(wrapWidth)));
+     tex_w += outline * 2;
+     if (tex_w <= 0 || tex_w > 4096) {
+@@ -1739,7 +1766,7 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
+             if (lx[k] < 0) continue;
+             const float gs = k < base_count ? scale : ruby_scale;
+             const auto *cell = glyph_atlas_.Lookup(
+-                info, {glyphs[k], gs, outline, color, outline_color});
++                info, {glyphs[k], gs, outline, color, outline_color, current_font_id_});
+             if (!cell) return false; // degenerate cell (legacy failure)
+             if (glyph_atlas_.WasReset()) { evicted = true; break; }
+             const int free_width=tex_w-2*outline-line_w[ly[k]];
+@@ -1790,6 +1817,7 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
+             l.content_y = number("top", 0);
+             l.text_pen_x = pen_x;
+             l.text_pen_y = pen_y;
++            l.text_width = max_line_w;
+             save_style(l);
+             Log(kLogInfo, "SetText: replaced " + id + " " +
+                               std::to_string(tex_w) + "x" + std::to_string(tex_h) +
+@@ -1807,6 +1835,7 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
+     l.content_y = number("top", 0);
+     l.text_pen_x = pen_x;
+     l.text_pen_y = pen_y;
++    l.text_width = max_line_w;
+     save_style(l);
+     l.z = 100; // above scene layers
+     InvalidateLayerIndex();
+@@ -1924,9 +1953,9 @@ void Compositor::ReleaseGl() {
+ 
+ void Compositor::Shutdown() {
+     ReleaseGl();
+-    delete static_cast<stbtt_fontinfo *>(font_info_);
++    fonts_.clear();
+     font_info_ = nullptr;
+-    font_data_.clear();
++    current_font_id_ = 0;
+     font_path_.clear();
+     font_ready_ = false;
+     present_cb_ = nullptr;
+@@ -2526,7 +2555,10 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
+                          const std::map<std::string, std::string>& style,
+                          const std::vector<TextRuby>& ruby) {
+     ++revision_;
+-    if (text.empty()) return false;
++    if (text.empty()) {
++        for (auto &l : layers_) if (l.id == id) { l.text.clear(); l.text_width = 0; }
++        return false;
++    }
+     const auto save_style = [&](Layer& layer) {
+         layer.text = text;
+         layer.text_size = size;
+@@ -2546,6 +2578,7 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
+             l.tex_w = tw; l.tex_h = th;
+             l.w = (float)tw; l.h = (float)th;
+             l.text_pen_x = (float)tw; l.text_pen_y = 0;
++            l.text_width = tw;
+             save_style(l);
+             Log(kLogInfo, "SetText: replaced " + id + " " + std::to_string(tw) + "x" +
+                               std::to_string(th) + " '" + text.substr(0, 24) + "'");
+@@ -2558,6 +2591,7 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
+     l.tex_w = tw; l.tex_h = th;
+     l.w = (float)tw; l.h = (float)th;
+     l.text_pen_x = (float)tw; l.text_pen_y = 0;
++    l.text_width = tw;
+     save_style(l);
+     l.x = 40.0f;
+     l.y = (float)stage_h_ - (float)th - 60.0f;
+diff --git a/src/render/compositor.h b/src/render/compositor.h
+index d417647..678612d 100644
+--- a/src/render/compositor.h
++++ b/src/render/compositor.h
+@@ -16,6 +16,7 @@
+ #include "util/text.h"
+ #include <functional>
+ #include <map>
++#include <memory>
+ #include <string>
+ #include <string_view>
+ #include <vector>
+@@ -73,6 +74,8 @@ struct Layer {
+     // End-of-text pen in texture space (where the next character would go),
+     // recorded by SetText. [glyph homing=1] parks the click-wait glyph here.
+     float text_pen_x = 0, text_pen_y = 0;
++    // Rendered maximum line width in pixels (for get_message_layer_width).
++    int text_width = 0;
+     // Optional warped triangle list (interleaved x,y,u,v in layer-local
+     // pixels); when non-empty the layer is drawn as triangles instead of a quad
+     // (E-mote per-icon mesh warp).
+@@ -162,6 +165,7 @@ public:
+     // the window group "1"). Materializes a texture-less glyph holder when
+     // the script has not created one yet. Returns false without a text layer.
+     bool HomeLayerToTextPen(const std::string& text_id, const std::string& glyph_id);
++    int GetTextWidth(const std::string& id) const;
+     double PendingTextMs(double now_ms) const;
+     bool FinishText(double now_ms);
+     // Override a layer's geometry with a warped triangle list (x,y,u,v per
+@@ -475,8 +479,16 @@ private:
+     std::function<void()> present_cb_;
+     std::set<std::string> dumped_;   // one-shot rect dump
+ 
+-    // font state (stbtt_fontinfo is heap-pimpl'd to keep this header lean)
+-    std::vector<uint8_t> font_data_;
++    // font state: cached by pack path so switching faces (e.g. inline italic
++    // tags or CJK/Latin UI) never wipes the shared glyph atlas of other layers.
++    struct CachedFont {
++        uint32_t id = 0;
++        std::vector<uint8_t> data;
++        std::shared_ptr<void> info; // owns stbtt_fontinfo
++    };
++    std::map<std::string, CachedFont> fonts_;
++    uint32_t next_font_id_ = 1;
++    uint32_t current_font_id_ = 0;
+     std::string font_path_;
+     void *font_info_ = nullptr;
+     bool font_ready_ = false;
+diff --git a/src/render/glyph_atlas.h b/src/render/glyph_atlas.h
+index bf9f132..c4ebe4b 100644
+--- a/src/render/glyph_atlas.h
++++ b/src/render/glyph_atlas.h
+@@ -25,12 +25,14 @@ namespace artc {
+ class GlyphAtlas {
+ public:
+     struct Key {
+-        int glyph = 0;             // font glyph index (font changes invalidate)
++        int glyph = 0;             // font glyph index within font_id
+         float scale = 0;           // stbtt pixel scale (main or ruby)
+         int outline = 0;           // outline radius in pixels
+         uint32_t color = 0;        // fill 0xRRGGBB
+         uint32_t outline_color = 0;
++        uint32_t font_id = 0;      // distinguishes distinct loaded font faces
+         bool operator<(const Key &o) const {
++            if (font_id != o.font_id) return font_id < o.font_id;
+             if (glyph != o.glyph) return glyph < o.glyph;
+             if (scale != o.scale) return scale < o.scale;
+             if (outline != o.outline) return outline < o.outline;
+diff --git a/src/script/lua_engine.h b/src/script/lua_engine.h
+index 02c4d8c..152e289 100644
+--- a/src/script/lua_engine.h
++++ b/src/script/lua_engine.h
+@@ -518,6 +518,7 @@ private:
+     // LAST chgmsg (font_of_), so each message slot keeps its own rect.
+     bool font_loaded_ = false;
+     std::map<std::string, std::map<std::string, std::string>> font_of_;
++    std::map<std::string, std::vector<std::map<std::string, std::string>>> font_stack_;
+     std::map<std::string, std::string> font_main_;   // widest visible area
+     std::map<std::string, std::string> font_name_;   // small visible area
+     std::map<std::string, std::string> font_defaults_; // [fontdefault]
+diff --git a/src/script/lua_tag_dispatch.cpp b/src/script/lua_tag_dispatch.cpp
+index dc6b065..dc93685 100644
+--- a/src/script/lua_tag_dispatch.cpp
++++ b/src/script/lua_tag_dispatch.cpp
+@@ -157,6 +157,7 @@ LuaEngine::TagTable() {
+         {"fontdefault", &LuaEngine::TagFontDefault},
+         {"fontinit", &LuaEngine::TagFontInit},
+         {"font_close", &LuaEngine::TagFontClose},
++        {"/font", &LuaEngine::TagFontClose},
+         {"glyph", &LuaEngine::TagGlyph},
+         {"chgmsg", &LuaEngine::TagChgMsg},
+         {"scetween", &LuaEngine::TagScetween},
+diff --git a/src/script/lua_tags_text.cpp b/src/script/lua_tags_text.cpp
+index 5ce2db1..fbed00d 100644
+--- a/src/script/lua_tags_text.cpp
++++ b/src/script/lua_tags_text.cpp
+@@ -77,10 +77,20 @@ bool LuaEngine::TagFont(const std::string &tag, TagAttrs &m) {
+                 font_loaded_ = true;
+         }
+     }
+-    if (!msg_layer_.empty())
++    const bool inline_override =
++        !msg_layer_.empty() && font_of_.count(msg_layer_) &&
++        !m.count("width") && !m.count("left") && !m.count("top");
++    if (!msg_layer_.empty()) {
++        if (inline_override) {
++            font_stack_[msg_layer_].push_back(font_of_[msg_layer_]);
++        } else {
++            font_stack_.erase(msg_layer_);
++        }
+         for (const auto& kv : merged) font_of_[msg_layer_][kv.first] = kv.second;
++    }
+     auto hidden = merged.find("show");
+     if (hidden != merged.end() && hidden->second == "none") return true;
++    if (inline_override) return true;
+     auto &slot = [&]() -> std::map<std::string, std::string> & {
+         auto w = merged.find("width");
+         return (w != merged.end() && std::atof(w->second.c_str()) >= 700)
+@@ -105,13 +115,25 @@ bool LuaEngine::TagFontInit(const std::string &tag, TagAttrs &m) {
+     // fontdefault values remain available after resetting current overrides.
+     font_main_.clear();
+     font_name_.clear();
+-    if (!msg_layer_.empty()) font_of_.erase(msg_layer_);
++    if (!msg_layer_.empty()) {
++        font_of_.erase(msg_layer_);
++        font_stack_.erase(msg_layer_);
++    }
+     return true;
+ }
+ 
+ bool LuaEngine::TagFontClose(const std::string &tag, TagAttrs &m) {
+     if (!compositor_) return false;
+-    if (!msg_layer_.empty()) font_of_.erase(msg_layer_);
++    if (!msg_layer_.empty()) {
++        auto it = font_stack_.find(msg_layer_);
++        if (it != font_stack_.end() && !it->second.empty()) {
++            font_of_[msg_layer_] = std::move(it->second.back());
++            it->second.pop_back();
++            if (it->second.empty()) font_stack_.erase(it);
++        } else {
++            font_of_.erase(msg_layer_);
++        }
++    }
+     return true;
+ }
+ 
+diff --git a/src/script/lua_tags_var.cpp b/src/script/lua_tags_var.cpp
+index e8b6e42..52cfd38 100644
+--- a/src/script/lua_tags_var.cpp
++++ b/src/script/lua_tags_var.cpp
+@@ -147,6 +147,11 @@ bool LuaEngine::TagVarRaw(lua_State *L) {
+             // UI help text vertically. We approximate with the height of
+             // the most recent `font` tag.
+             vars_[name] = std::to_string(msg_layer_height_);
++        } else if (std::string(sys) == "get_message_layer_width") {
++            const int w = (compositor_ && !msg_layer_.empty())
++                              ? compositor_->GetTextWidth(msg_layer_)
++                              : 0;
++            vars_[name] = std::to_string(w);
+         } else if (std::string(sys) == "get_layer_info") {
+             // slider_dragX reads the pinned layer's stored left to derive
+             // the drag percentage — return the raw stored offsets.
+diff --git a/tests/engine_context_regressions.cpp b/tests/engine_context_regressions.cpp
+index 981b03a..443e3d0 100644
+--- a/tests/engine_context_regressions.cpp
++++ b/tests/engine_context_regressions.cpp
+@@ -173,6 +173,36 @@ int main() {
+         Check(ctx.Start(false) && ctx.BootFramework(), "session reboots after finalizer teardown");
+     }
+     ctx.Shutdown();
++    // OS-matched stage resolution + get_message_layer_width + inline /font restore.
++    const auto dual = root / "dual-os";
++    fs::create_directories(dual);
++    write(dual, {{"system.ini", "[WINDOWS]\nWIDTH=1920\nHEIGHT=1080\n[ANDROID]\nWIDTH=1280\nHEIGHT=720\n"},
++                 {"system/first.iet", "*top\n[stop]\n"}});
++    Check(ctx.Open(dual.string(), "windows"), "open dual-os pack as windows");
++    Check(ctx.stageW() == 1920 && ctx.stageH() == 1080, "windows os selects [WINDOWS] 1920x1080 stage");
++    Check(ctx.Start(false) && ctx.BootFramework(), "boot dual-os windows session");
++    Check(ctx.lua().DoString(R"(
++        e:tag{'chgmsg', id='msg.name', layered='1'}
++        e:tag{'font', face='font/base.ttf', size='40', left='100', top='700', width='800', height='200'}
++        e:tag{'print', data='Speaker'}
++        e:tag{'var', system='get_message_layer_width', name='t.name_w'}
++        assert(tonumber(e:var('t.name_w')) > 0, 'get_message_layer_width returns positive width')
++        e:tag{'font', face='font/italic.ttf', size='32'}
++        e:tag{'print', data=' emphasis'}
++        e:tag{'/font'}
++        e:tag{'print', data=' tail'}
++    )", "message width and inline /font"), "get_message_layer_width and /font stack restore succeed");
++    {
++        const artc::Layer *layer = nullptr;
++        for (const auto &l : ctx.compositor().Layers())
++            if (l.id == "msg.name") { layer = &l; break; }
++        Check(layer != nullptr && layer->text_size == 40.0f,
++              "/font restores layer base font size after inline override");
++    }
++    ctx.Shutdown();
++    Check(ctx.Open(dual.string(), "android"), "open dual-os pack as android");
++    Check(ctx.stageW() == 1280 && ctx.stageH() == 720, "android os selects [ANDROID] 1280x720 stage");
++    ctx.Shutdown();
+     fs::remove_all(root);
+     return failures ? 1 : 0;
+ }
+diff --git a/tests/glyph_atlas_regressions.cpp b/tests/glyph_atlas_regressions.cpp
+index 21eb304..1ae51fd 100644
+--- a/tests/glyph_atlas_regressions.cpp
++++ b/tests/glyph_atlas_regressions.cpp
+@@ -94,6 +94,9 @@ int main() {
+     const artc::GlyphAtlas::Entry *recolor =
+         atlas.Lookup(&info, {glyph_a, s32, 0, 0xff0000, 0});
+     Check(recolor != e1, "color variant is a new cell");
++    const artc::GlyphAtlas::Entry *other_font =
++        atlas.Lookup(&info, {glyph_a, s32, 0, 0xffffff, 0, 2});
++    Check(other_font != nullptr && other_font != e1, "distinct font_id is a separate cell");
+ 
+     // ---- cells on the same page do not overlap ----
+     auto disjoint = [](const artc::GlyphAtlas::Entry *a,
+@@ -101,7 +104,8 @@ int main() {
+         return a->u1 <= b->u0 || b->u1 <= a->u0 || a->v1 <= b->v0 ||
+                b->v1 <= a->v0;
+     };
+-    Check(disjoint(e1, outline) && disjoint(e1, recolor) && disjoint(outline, recolor),
++    Check(disjoint(e1, outline) && disjoint(e1, recolor) && disjoint(outline, recolor) &&
++              disjoint(e1, other_font),
+           "packed cells are pairwise disjoint");
+ 
+     // ---- page generation advances on placement only ----
+@@ -117,7 +121,7 @@ int main() {
+     Check(atlas.Pages().empty(), "invalidate clears pages");
+     Check(atlas.Lookup(&info, {glyph_a, s32, 0, 0xffffff, 0}) != nullptr,
+           "lookup after invalidate re-places");
+-    Check(atlas.Misses() == m0 + 6, "post-invalidate lookup is a miss");
++    Check(atlas.Misses() == m0 + 7, "post-invalidate lookup is a miss");
+     Check(!atlas.WasReset(), "manual invalidate is not an eviction");
+ 
+     if (g_failures == 0) std::cout << "glyph_atlas_regressions: ok\n";

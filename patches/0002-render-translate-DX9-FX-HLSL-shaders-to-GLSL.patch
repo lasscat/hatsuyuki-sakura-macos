@@ -1,0 +1,360 @@
+From c69ee562d8601bbad21df8b3330ae86fdce4324a Mon Sep 17 00:00:00 2001
+From: lasscat <68801127+lasscat@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 19:38:25 -0800
+Subject: [PATCH 2/4] render: translate DX9 FX HLSL shaders to GLSL
+
+---
+ src/render/hlsl_glsl.cpp        | 225 ++++++++++++++++++++++++++++++--
+ tests/hlsl_glsl_regressions.cpp |  57 ++++++++
+ 2 files changed, 272 insertions(+), 10 deletions(-)
+
+diff --git a/src/render/hlsl_glsl.cpp b/src/render/hlsl_glsl.cpp
+index c373fe5..46da026 100644
+--- a/src/render/hlsl_glsl.cpp
++++ b/src/render/hlsl_glsl.cpp
+@@ -1,6 +1,11 @@
+ #include "render/hlsl_glsl.h"
+ 
++#include <cctype>
++#include <map>
+ #include <regex>
++#include <sstream>
++#include <utility>
++#include <vector>
+ 
+ namespace artc {
+ namespace {
+@@ -53,17 +58,136 @@ std::string ReplaceWord(const std::string &src, const std::string &word,
+     return std::regex_replace(src, std::regex("\\b" + word + "\\b"), replacement);
+ }
+ 
++// Find the index of the matching '}' for the '{' at open_brace, or npos.
++size_t FindMatchingBrace(const std::string &s, size_t open_brace) {
++    if (open_brace >= s.size() || s[open_brace] != '{') return std::string::npos;
++    int depth = 0;
++    for (size_t i = open_brace; i < s.size(); ++i) {
++        if (s[i] == '{') ++depth;
++        else if (s[i] == '}') {
++            if (--depth == 0) return i;
++        }
++    }
++    return std::string::npos;
++}
++
++// Normalize CRLF -> LF and strip `//...` line comments (which may hold raw
++// Shift-JIS bytes that desktop GLSL compilers reject).
++std::string StripLineComments(const std::string &src) {
++    std::string out;
++    out.reserve(src.size());
++    size_t i = 0;
++    while (i < src.size()) {
++        if (src[i] == '\r') {
++            ++i;
++            continue;
++        }
++        if (i + 1 < src.size() && src[i] == '/' && src[i + 1] == '/') {
++            while (i < src.size() && src[i] != '\n') ++i;
++            continue;
++        }
++        out.push_back(src[i++]);
++    }
++    return out;
++}
++
++// Remove every balanced `{ ... }` block whose header matches `header_re` (the
++// regex must end at the opening `{`).
++std::string StripBraceBlocks(const std::string &src, const std::regex &header_re) {
++    std::string s = src;
++    std::smatch m;
++    while (std::regex_search(s, m, header_re)) {
++        const size_t start = static_cast<size_t>(m.position());
++        const size_t open_brace = start + static_cast<size_t>(m.length()) - 1;
++        const size_t close_brace = FindMatchingBrace(s, open_brace);
++        if (close_brace == std::string::npos) break;
++        size_t end = close_brace + 1;
++        while (end < s.size() && (s[end] == ' ' || s[end] == '\t')) ++end;
++        if (end < s.size() && s[end] == ';') ++end;
++        s.erase(start, end - start);
++    }
++    return s;
++}
++
++// Parse and remove DX9 FX `sampler <S> = sampler_state { texture = <<T>>; ... };`
++// declarations, collecting `S -> T` aliases.
++std::string StripSamplerStates(const std::string &src,
++                               std::vector<std::pair<std::string, std::string>> &aliases) {
++    std::string s = src;
++    const std::regex sampler_re(
++        R"(\bsampler(?:2D)?\s+(\w+)\s*=\s*sampler_state\s*\{)");
++    const std::regex tex_re(R"(\btexture\s*=\s*<\s*(\w+)\s*>)");
++    std::smatch m;
++    while (std::regex_search(s, m, sampler_re)) {
++        const std::string sampler_name = m[1].str();
++        const size_t start = static_cast<size_t>(m.position());
++        const size_t open_brace = start + static_cast<size_t>(m.length()) - 1;
++        const size_t close_brace = FindMatchingBrace(s, open_brace);
++        if (close_brace == std::string::npos) break;
++        const std::string body = s.substr(open_brace, close_brace - open_brace + 1);
++        std::smatch tm;
++        if (std::regex_search(body, tm, tex_re)) {
++            aliases.emplace_back(sampler_name, tm[1].str());
++        }
++        size_t end = close_brace + 1;
++        while (end < s.size() && (s[end] == ' ' || s[end] == '\t')) ++end;
++        if (end < s.size() && s[end] == ';') ++end;
++        s.erase(start, end - start);
++    }
++    return s;
++}
++
++// Promote file-scope HLSL uniform variables (bare `<type> <name>[N];` at brace
++// depth 0 without `const`/`static`/`uniform`/`varying`/`attribute` or `=`) to
++// GLSL `uniform` declarations.
++std::string PromoteGlobalUniforms(const std::string &src) {
++    static const std::regex bare_global_re(
++        R"(^([ \t]*)((?:float|half|fixed|int|bool)(?:[234](?:x[234])?)?)\s+(\w+(?:\s*\[\s*\d+\s*\])?)\s*;\s*$)");
++    std::string out;
++    out.reserve(src.size() + 128);
++    int depth = 0;
++    size_t pos = 0;
++    while (pos <= src.size()) {
++        const size_t eol = src.find('\n', pos);
++        const std::string line = src.substr(
++            pos, eol == std::string::npos ? std::string::npos : eol - pos);
++        if (depth == 0 && std::regex_match(line, bare_global_re)) {
++            out += std::regex_replace(line, bare_global_re, "$1uniform $2 $3;");
++        } else {
++            out += line;
++        }
++        for (char c : line) {
++            if (c == '{') ++depth;
++            else if (c == '}' && depth > 0) --depth;
++        }
++        if (eol == std::string::npos) break;
++        out.push_back('\n');
++        pos = eol + 1;
++    }
++    return out;
++}
++
+ } // namespace
+ 
+ bool LooksLikeHlsl(const std::string &source) {
+     return source.find("register(") != std::string::npos ||
+            source.find(" register ") != std::string::npos ||
+            source.find("tex2D") != std::string::npos ||
+-           std::regex_search(source, std::regex(R"((?:float4|half4)\s+ps\s*\()"));
++           source.find("sampler_state") != std::string::npos ||
++           std::regex_search(source, std::regex(R"((?:void|float4|half4)\s+ps\s*\()"));
+ }
+ 
+ std::string TranslateHlslToGlsl(const std::string &source) {
+-    std::string s = source;
++    std::string s = StripLineComments(source);
++
++    // 0) DX9 FX blocks: collect sampler_state aliases, strip vertex shader and
++    // technique blocks, and convert `texture foo;` -> `uniform sampler2D foo;`.
++    std::vector<std::pair<std::string, std::string>> sampler_aliases;
++    s = StripSamplerStates(s, sampler_aliases);
++    s = std::regex_replace(s, std::regex(R"(\btexture\s+(\w+)\s*;)"),
++                           "uniform sampler2D $1;");
++    s = StripBraceBlocks(s, std::regex(R"(\btechnique\s+\w+\s*\{)"));
++    s = StripBraceBlocks(s, std::regex(R"(\bvoid\s+vs\s*\([^)]*\)[^{]*\{)"));
+ 
+     // 1) `sampler2D name : register(s0);` -> `uniform sampler2D name;`
+     s = std::regex_replace(
+@@ -72,14 +196,73 @@ std::string TranslateHlslToGlsl(const std::string &source) {
+     // Any leftover register annotations.
+     s = std::regex_replace(s, std::regex(R"(\s*:\s*register\s*\(\s*\w+\s*\))"), "");
+ 
+-    // 2) ps() entry -> main(), binding the uv parameter to the varying.
+-    std::string uvName = "uv";
++    // Promote file-scope HLSL parameters (`float alpha;`, `float weights[8];`)
++    // to GLSL uniforms before rewriting ps().
++    s = PromoteGlobalUniforms(s);
++
++    // 2) ps() entry -> main().
++    // Handle both DX9 FX `void ps(..., out float4 result : COLOR0) { ... }`
++    // and fragment-return `float4 ps(float2 uv : TEXCOORD0) : COLOR { ... }`.
+     std::smatch m;
+-    const std::regex ps_re(
++    const std::regex void_ps_re(R"(\bvoid\s+ps\s*\(([^)]*)\)[^{]*\{)");
++    const std::regex ret_ps_re(
+         R"((?:float4|half4|vec4)\s+ps\s*\(\s*\w*\s+(\w+)[^)]*\)[^{]*\{)");
+-    if (std::regex_search(s, m, ps_re)) {
+-        uvName = m[1].str();
+-        s = std::regex_replace(s, ps_re, "void main() {\n    vec2 " + uvName + " = resultCoord1;\n");
++    bool void_ps_mode = false;
++    if (std::regex_search(s, m, void_ps_re)) {
++        void_ps_mode = true;
++        const std::string params = m[1].str();
++        const size_t start = static_cast<size_t>(m.position());
++        const size_t open_brace = start + static_cast<size_t>(m.length()) - 1;
++        const size_t close_brace = FindMatchingBrace(s, open_brace);
++
++        std::string tc0_name, tc1_name, out_name;
++        std::istringstream pstream(params);
++        std::string item;
++        const std::regex param_re(
++            R"(^\s*(?:(in|out|inout)\s+)?\w+\s+(\w+)\s*(?::\s*(\w+))?\s*$)");
++        while (std::getline(pstream, item, ',')) {
++            std::smatch pm;
++            if (!std::regex_match(item, pm, param_re)) continue;
++            const std::string qual = pm[1].str();
++            const std::string name = pm[2].str();
++            const std::string sem = pm[3].str();
++            if (qual == "out" || sem == "COLOR" || sem == "COLOR0") {
++                out_name = name;
++            } else if (sem == "TEXCOORD0") {
++                tc0_name = name;
++            } else if (sem == "TEXCOORD1") {
++                tc1_name = name;
++            }
++        }
++
++        std::string prologue = "void main() {\n";
++        if (!tc0_name.empty()) {
++            const char *src_coord = tc1_name.empty() ? "resultCoord1" : "resultCoord0";
++            prologue += "    vec2 " + tc0_name + " = " + src_coord + ";\n";
++        }
++        if (!tc1_name.empty()) {
++            prologue += "    vec2 " + tc1_name + " = resultCoord1;\n";
++        }
++        if (!out_name.empty()) {
++            prologue += "    vec4 " + out_name + " = vec4(0.0);\n";
++        }
++
++        if (close_brace != std::string::npos) {
++            std::string body = s.substr(open_brace + 1, close_brace - open_brace - 1);
++            if (!out_name.empty()) {
++                body = std::regex_replace(
++                    body, std::regex(R"(\breturn\s*;)"),
++                    "{ gl_FragColor = " + out_name + "; return; }");
++                body += "\n    gl_FragColor = " + out_name + ";\n";
++            }
++            s.replace(start, close_brace - start + 1, prologue + body + "}");
++        } else {
++            s.replace(start, static_cast<size_t>(m.length()), prologue);
++        }
++    } else if (std::regex_search(s, m, ret_ps_re)) {
++        const std::string uvName = m[1].str();
++        s = std::regex_replace(s, ret_ps_re,
++                               "void main() {\n    vec2 " + uvName + " = resultCoord1;\n");
+     } else {
+         // Parameterless or unusual ps() shape: just rename the entry point.
+         s = std::regex_replace(s, std::regex(R"(\bps\s*\()"), "main(");
+@@ -87,6 +270,9 @@ std::string TranslateHlslToGlsl(const std::string &source) {
+ 
+     // 3) texture sampling and sampler aliases.
+     s = ReplaceCall(s, "tex2D", "texture2D", "");
++    for (const auto &alias : sampler_aliases) {
++        s = ReplaceWord(s, alias.first, alias.second);
++    }
+     s = ReplaceWord(s, "samplerFore", "textureFore");
+     s = ReplaceWord(s, "samplerBack", "textureBack");
+ 
+@@ -113,8 +299,27 @@ std::string TranslateHlslToGlsl(const std::string &source) {
+     s = ReplaceCall(s, "fmod", "mod", "");
+     s = ReplaceCall(s, "atan2", "atan", "");
+ 
+-    // 6) `return expr;` -> `gl_FragColor = expr;` (ps had a float4 return).
+-    s = std::regex_replace(s, std::regex(R"(\breturn\b)"), "gl_FragColor =");
++    // 6) `return expr;` -> `gl_FragColor = expr;` (only when ps had a float4 return).
++    if (!void_ps_mode) {
++        s = std::regex_replace(s, std::regex(R"(\breturn\b)"), "gl_FragColor =");
++    }
++
++    // 7) Ensure fragment precision and stage varyings referenced by the body are declared.
++    std::string header;
++    if (s.find("precision ") == std::string::npos) {
++        header += "precision highp float;\n";
++    }
++    if (s.find("resultCoord0") != std::string::npos &&
++        s.find("varying vec2 resultCoord0") == std::string::npos) {
++        header += "varying vec2 resultCoord0;\n";
++    }
++    if (s.find("resultCoord1") != std::string::npos &&
++        s.find("varying vec2 resultCoord1") == std::string::npos) {
++        header += "varying vec2 resultCoord1;\n";
++    }
++    if (!header.empty()) {
++        s = header + s;
++    }
+ 
+     return s;
+ }
+diff --git a/tests/hlsl_glsl_regressions.cpp b/tests/hlsl_glsl_regressions.cpp
+index 99b847a..642cc2f 100644
+--- a/tests/hlsl_glsl_regressions.cpp
++++ b/tests/hlsl_glsl_regressions.cpp
+@@ -41,6 +41,62 @@ float4 ps(float2 uv : TEXCOORD0) : COLOR
+     Check(Has(glsl, "gl_FragColor ="), "return -> gl_FragColor");
+ }
+ 
++void TestTranslateDx9FxEffect() {
++    const std::string hlsl = "// raw comment\r\n"
++        "texture textureBack;\r\n"
++        "texture textureFore;\r\n"
++        "texture textureMask;\r\n"
++        "sampler samplerBack = sampler_state { texture = <textureBack>; MinFilter = LINEAR; };\r\n"
++        "sampler samplerFore = sampler_state { texture = <textureFore>; MinFilter = LINEAR; };\r\n"
++        "sampler samplerMask = sampler_state { texture = <textureMask>; MinFilter = LINEAR; };\r\n"
++        "float alpha;\r\n"
++        "float3 colorMultiply;\r\n"
++        "float weights[8];\r\n"
++        "const float3 graydata = float3(0.298912, 0.586611, 0.114478);\r\n"
++        "void vs(float4 position : POSITION, float2 texCoord0 : TEXCOORD0, float2 texCoord1 : TEXCOORD1,\r\n"
++        "        out float4 resultPosition : POSITION, out float2 resultTexCoord0 : TEXCOORD0, out float2 resultTexCoord1 : TEXCOORD1)\r\n"
++        "{\r\n"
++        "    resultPosition = position;\r\n"
++        "    resultTexCoord0 = texCoord0;\r\n"
++        "    resultTexCoord1 = texCoord1;\r\n"
++        "}\r\n"
++        "void ps(float2 texCoord0 : TEXCOORD0, float2 texCoord1 : TEXCOORD1, out float4 result : COLOR0)\r\n"
++        "{\r\n"
++        "    float4 fore = tex2D(samplerFore, texCoord1) * weights[0];\r\n"
++        "    float4 mask = tex2D(samplerMask, texCoord1);\r\n"
++        "    float gray = dot(fore.rgb, graydata);\r\n"
++        "    fore.rgb = float3(gray, gray, gray);\r\n"
++        "    fore.a *= mask.a * alpha;\r\n"
++        "    result = fore;\r\n"
++        "}\r\n"
++        "technique technique0\r\n"
++        "{\r\n"
++        "    pass p0\r\n"
++        "    {\r\n"
++        "        VertexShader = compile vs_2_0 vs();\r\n"
++        "        PixelShader = compile ps_3_0 ps();\r\n"
++        "    }\r\n"
++        "}\r\n";
++    Check(artc::LooksLikeHlsl(hlsl), "detects DX9 FX HLSL");
++    const std::string glsl = artc::TranslateHlslToGlsl(hlsl);
++    Check(Has(glsl, "varying vec2 resultCoord0;"), "declares resultCoord0 varying");
++    Check(Has(glsl, "varying vec2 resultCoord1;"), "declares resultCoord1 varying");
++    Check(Has(glsl, "uniform sampler2D textureFore;"), "texture -> uniform sampler2D");
++    Check(Has(glsl, "uniform sampler2D textureMask;"), "mask texture -> uniform sampler2D");
++    Check(Has(glsl, "uniform float alpha;"), "promotes global float to uniform");
++    Check(Has(glsl, "uniform vec3 colorMultiply;"), "promotes global float3 to uniform vec3");
++    Check(Has(glsl, "uniform float weights[8];"), "promotes global array to uniform array");
++    Check(Has(glsl, "const vec3 graydata = vec3("), "preserves const global");
++    Check(Has(glsl, "void main()"), "void ps -> void main");
++    Check(Has(glsl, "texture2D(textureFore, texCoord1)"), "samplerFore aliased to textureFore");
++    Check(Has(glsl, "texture2D(textureMask, texCoord1)"), "samplerMask aliased to textureMask");
++    Check(Has(glsl, "gl_FragColor = result;"), "out COLOR0 assigned to gl_FragColor");
++    Check(!Has(glsl, "sampler_state"), "strips sampler_state");
++    Check(!Has(glsl, "technique"), "strips technique block");
++    Check(!Has(glsl, "void vs"), "strips vertex shader");
++    Check(!Has(glsl, "texture textureFore"), "no raw texture keyword left");
++}
++
+ void TestNonHlslUntouched() {
+     const std::string glsl = "precision highp float;\nvoid main(){gl_FragColor=vec4(1.0);}";
+     Check(!artc::LooksLikeHlsl(glsl), "GLSL not detected as HLSL");
+@@ -50,6 +106,7 @@ void TestNonHlslUntouched() {
+ 
+ int main() {
+     TestTranslate();
++    TestTranslateDx9FxEffect();
+     TestNonHlslUntouched();
+     if (g_failures == 0) std::cout << "hlsl_glsl_regressions: ok\n";
+     return g_failures == 0 ? 0 : 1;

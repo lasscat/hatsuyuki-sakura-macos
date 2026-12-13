@@ -1,0 +1,204 @@
+From 1d13a067cbf6eefd7e34211ba99ef339e8e2ab47 Mon Sep 17 00:00:00 2001
+From: lasscat <68801127+lasscat@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 19:38:25 -0800
+Subject: [PATCH 1/4] pack: honor loose-file precedence and 0-byte loose
+ tombstones
+
+---
+ src/pack/pack_manager.cpp | 79 +++++++++++++++++++++++++++------------
+ tests/pf8_regressions.cpp | 67 +++++++++++++++++++++++++++++++++
+ 2 files changed, 122 insertions(+), 24 deletions(-)
+
+diff --git a/src/pack/pack_manager.cpp b/src/pack/pack_manager.cpp
+index b11e5d8..a62ff7f 100644
+--- a/src/pack/pack_manager.cpp
++++ b/src/pack/pack_manager.cpp
+@@ -5,6 +5,7 @@
+ #include <fstream>
+ #include <algorithm>
+ #if !defined(_WIN32)
++#include <sys/stat.h>
+ #include <unistd.h>
+ #endif
+ 
+@@ -56,41 +57,71 @@ bool PackManager::OpenChain(const std::string &base_path,
+ }
+ 
+ bool PackManager::Read(const std::string &name, std::vector<uint8_t> &out) const {
++    // Loose files next to the PFS take precedence over packed entries, matching
++    // Artemis Engine on Windows. A 0-byte loose file acts as an explicit
++    // tombstone masking the archived file (e.g. DRM-free system/extend/auth.lua).
++    const auto path = LoosePath(base_path_, name);
++    if (!path.empty()) {
++        if (provider_.read) {
++            std::vector<uint8_t> loose;
++            if (provider_.read(path.string(), loose)) {
++                if (loose.empty()) return false;
++                out = std::move(loose);
++                return true;
++            }
++        } else {
++            std::error_code error;
++            if (std::filesystem::is_regular_file(path, error) && !error) {
++                std::ifstream input(path, std::ios::binary | std::ios::ate);
++                if (!input) return false;
++                const auto size = input.tellg();
++                if (size < 0 || static_cast<uint64_t>(size) > 0x7fffffff) return false;
++                if (size == 0) return false; // 0-byte loose tombstone
++                std::vector<uint8_t> bytes(static_cast<size_t>(size));
++                input.seekg(0);
++                if (!input.read(reinterpret_cast<char *>(bytes.data()), size)) return false;
++                out = std::move(bytes);
++                return true;
++            }
++        }
++    }
+     // later-pack-wins: walk the chain backwards
+     for (auto it = packs_.rbegin(); it != packs_.rend(); ++it) {
+         if ((*it)->Read(name, out)) return true;
+     }
+-    // Games commonly distribute movies beside the PFS rather than inside it.
+-    const auto path=LoosePath(base_path_,name);
+-    if(path.empty()) return false;
+-    if (provider_.read) return provider_.read(path, out);
+-    std::ifstream input(path,std::ios::binary|std::ios::ate);
+-    if(!input) return false;
+-    const auto size=input.tellg();
+-    if(size<0 || static_cast<uint64_t>(size)>0x7fffffff) return false;
+-    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+-    input.seekg(0);
+-    if(size && !input.read(reinterpret_cast<char*>(bytes.data()),size)) return false;
+-    out=std::move(bytes);
+-    return true;
++    return false;
+ }
+ 
+ bool PackManager::Exists(const std::string &name) const {
++    const auto path = LoosePath(base_path_, name);
++    if (!path.empty()) {
++        if (provider_.openRead) {
++            const int fd = provider_.openRead(path.string());
++            if (fd >= 0) {
++                bool non_empty = true;
++#if !defined(_WIN32)
++                struct stat st {};
++                if (::fstat(fd, &st) == 0 && st.st_size == 0) non_empty = false;
++                ::close(fd);
++#endif
++                return non_empty;
++            }
++        } else if (provider_.read) {
++            std::vector<uint8_t> loose;
++            if (provider_.read(path.string(), loose)) return !loose.empty();
++        } else {
++            std::error_code error;
++            if (std::filesystem::is_regular_file(path, error) && !error) {
++                const auto size = std::filesystem::file_size(path, error);
++                return !error && size > 0; // 0-byte loose tombstone returns false
++            }
++        }
++    }
+     Pf8Entry e;
+     for (auto it = packs_.rbegin(); it != packs_.rend(); ++it) {
+         if ((*it)->Find(name, e)) return true;
+     }
+-    const auto path=LoosePath(base_path_,name);
+-    std::error_code error;
+-    if (provider_.openRead) {
+-        const int fd = provider_.openRead(path);
+-        if (fd < 0) return false;
+-#if !defined(_WIN32)
+-        ::close(fd);
+-#endif
+-        return true;
+-    }
+-    return !path.empty() && std::filesystem::is_regular_file(path,error);
++    return false;
+ }
+ 
+ std::string PackManager::FindFont() const {
+diff --git a/tests/pf8_regressions.cpp b/tests/pf8_regressions.cpp
+index 30b95f0..b778928 100644
+--- a/tests/pf8_regressions.cpp
++++ b/tests/pf8_regressions.cpp
+@@ -230,6 +230,72 @@ void TestDescriptorProvider() {
+ #endif
+ }
+ 
++void TestLooseOverrideAndZeroByteTombstone() {
++    const auto dir = std::filesystem::temp_directory_path() / "artc_loose_tombstone_test";
++    std::filesystem::remove_all(dir);
++    std::filesystem::create_directories(dir / "system" / "extend");
++
++    const auto pack_path = dir / "root.pfs";
++    {
++        const auto bytes = BuildPack('8', {
++            {"system/extend/auth.lua", {'A', 'U', 'T', 'H'}},
++            {"system/override.txt", {'O', 'L', 'D'}},
++            {"system/packed_only.txt", {'P', 'K', 'G'}},
++        });
++        std::ofstream out(pack_path, std::ios::binary | std::ios::trunc);
++        out.write(reinterpret_cast<const char *>(bytes.data()),
++                  static_cast<std::streamsize>(bytes.size()));
++    }
++    // 0-byte loose tombstone masks archived system/extend/auth.lua.
++    { std::ofstream empty(dir / "system" / "extend" / "auth.lua", std::ios::binary | std::ios::trunc); }
++    // Non-empty loose file overrides archived system/override.txt.
++    {
++        std::ofstream ov(dir / "system" / "override.txt", std::ios::binary | std::ios::trunc);
++        ov.write("NEW", 3);
++    }
++
++    artc::PackManager packs;
++    Check(packs.OpenChain(pack_path.string(), {}), "open pack for loose override test");
++    std::vector<uint8_t> out;
++    Check(!packs.Exists("system/extend/auth.lua"), "0-byte loose tombstone hides packed file in Exists");
++    Check(!packs.Read("system/extend/auth.lua", out), "0-byte loose tombstone hides packed file in Read");
++    Check(packs.Exists("system/override.txt"), "non-empty loose file reports Exists");
++    Check(packs.Read("system/override.txt", out) && out == std::vector<uint8_t>({'N', 'E', 'W'}),
++          "non-empty loose file takes precedence over packed entry");
++    Check(packs.Exists("system/packed_only.txt"), "packed-only file still Exists");
++    Check(packs.Read("system/packed_only.txt", out) && out == std::vector<uint8_t>({'P', 'K', 'G'}),
++          "packed-only file still reads");
++
++    // Provider-backed tombstone and override semantics.
++    artc::PackManager::FileProvider provider;
++    provider.openRead = [](const std::string &name) -> int {
++#if !defined(_WIN32)
++        return ::open(name.c_str(), O_RDONLY);
++#else
++        (void)name;
++        return -1;
++#endif
++    };
++    provider.read = [](const std::string &name, std::vector<uint8_t> &bytes) -> bool {
++        std::ifstream in(name, std::ios::binary | std::ios::ate);
++        if (!in) return false;
++        const auto sz = in.tellg();
++        if (sz < 0) return false;
++        bytes.resize(static_cast<size_t>(sz));
++        in.seekg(0);
++        if (sz && !in.read(reinterpret_cast<char *>(bytes.data()), sz)) return false;
++        return true;
++    };
++    artc::PackManager ppacks;
++    Check(ppacks.OpenChain(pack_path.string(), {}, provider), "open provider pack for tombstone test");
++    Check(!ppacks.Exists("system/extend/auth.lua"), "provider 0-byte tombstone hides packed file in Exists");
++    Check(!ppacks.Read("system/extend/auth.lua", out), "provider 0-byte tombstone hides packed file in Read");
++    Check(ppacks.Read("system/override.txt", out) && out == std::vector<uint8_t>({'N', 'E', 'W'}),
++          "provider loose override takes precedence over pack");
++
++    std::filesystem::remove_all(dir);
++}
++
+ } // namespace
+ 
+ int main() {
+@@ -239,6 +305,7 @@ int main() {
+     TestDecodeToUtf8();
+     TestPackChainGap();
+     TestDescriptorProvider();
++    TestLooseOverrideAndZeroByteTombstone();
+     if (g_failures == 0) std::cout << "pf8_regressions: ok\n";
+     return g_failures == 0 ? 0 : 1;
+ }
